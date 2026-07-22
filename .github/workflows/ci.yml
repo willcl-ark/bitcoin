@@ -428,10 +428,103 @@ jobs:
       - name: CI script
         run: ./ci/test_run_all.sh
 
+      - name: Archive macOS arm64 binaries
+        run: |
+          tar -cf macos-arm64-binaries.tar \
+            --directory="${BASE_BUILD_DIR}" \
+            bin/bench_bitcoin \
+            bin/bitcoin \
+            bin/bitcoin-chainstate \
+            bin/bitcoin-cli \
+            bin/bitcoin-node \
+            bin/bitcoin-tx \
+            bin/bitcoin-util \
+            bin/bitcoin-wallet \
+            bin/bitcoind \
+            bin/test_bitcoin \
+            bin/test_kernel \
+            lib/libbitcoinkernel.dylib \
+            src/secp256k1/bin/exhaustive_tests \
+            src/secp256k1/bin/noverify_tests \
+            src/secp256k1/bin/tests \
+            src/univalue/object \
+            src/univalue/unitester \
+            test/config.ini
+
+      - name: Upload macOS arm64 binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-arm64-binaries-${{ github.run_id }}
+          path: macos-arm64-binaries.tar
+          if-no-files-found: error
+
       - name: Save caches
         uses: ./.github/actions/cache/save
         with:
           provider: ${{ github.repository == 'bitcoin/bitcoin' && 'warp' || 'gha' }}
+
+  macos-cross-arm64-native:
+    name: 'macOS arm64, test cross-built'
+    needs: [macos-cross-arm64, record-frozen-commit]
+    runs-on: ${{ github.repository == 'bitcoin/bitcoin' && 'warp-macos-26-arm64-6x' || 'macos-26' }}
+    timeout-minutes: 120
+
+    env:
+      TEST_RUNNER_TIMEOUT_FACTOR: 40
+
+    steps:
+      - *ANNOTATION_PR_NUMBER
+
+      - *CHECKOUT_FROZEN
+
+      - name: Download macOS arm64 binaries
+        uses: actions/download-artifact@v8
+        with:
+          name: macos-arm64-binaries-${{ github.run_id }}
+
+      - name: Unpack cross-built binaries
+        run: |
+          tar -xf macos-arm64-binaries.tar
+          ./bin/bitcoind -version
+
+      - name: Download unit test data
+        run: |
+          mkdir unit_test_data
+          ./ci/retry/retry curl --location --fail \
+            https://github.com/bitcoin-core/qa-assets/raw/main/unit_test_data/script_assets_test.json \
+            -o unit_test_data/script_assets_test.json
+
+      - name: Run unit tests
+        env:
+          DIR_UNIT_TEST_DATA: ${{ github.workspace }}/unit_test_data
+        run: |
+          ./bin/test_bitcoin -l test_suite
+          DYLD_LIBRARY_PATH="${{ github.workspace }}/lib" ./bin/test_kernel
+          ./src/secp256k1/bin/exhaustive_tests
+          ./src/secp256k1/bin/noverify_tests
+          ./src/secp256k1/bin/tests
+          ./src/univalue/object
+          ./src/univalue/unitester
+
+      - name: Prepare functional tests
+        run: |
+          mv test/with_sanitizer_env.py.in test/with_sanitizer_env.py
+          sed -i '' "s|^SRCDIR=.*|SRCDIR=${{ github.workspace }}|" test/config.ini
+          sed -i '' "s|^BUILDDIR=.*|BUILDDIR=${{ github.workspace }}|" test/config.ini
+          sed -i '' "s|^RPCAUTH=.*|RPCAUTH=${{ github.workspace }}/share/rpcauth/rpcauth.py|" test/config.ini
+          cat test/config.ini
+
+      - name: Run functional tests
+        env:
+          TEST_RUNNER_EXTRA: "--timeout-factor=${{ env.TEST_RUNNER_TIMEOUT_FACTOR }} ${{ case(github.event_name == 'pull_request', '', '--extended') }}"
+        run: |
+          DYLD_LIBRARY_PATH="${{ github.workspace }}/lib" \
+            python3 test/functional/test_runner.py \
+              --jobs "$(sysctl -n hw.ncpu)" \
+              --quiet \
+              --tmpdirprefix="${RUNNER_TEMP}" \
+              --combinedlogslen=99999999 \
+              ${TEST_RUNNER_EXTRA}
 
   ci-matrix:
     name: ${{ matrix.name }}
