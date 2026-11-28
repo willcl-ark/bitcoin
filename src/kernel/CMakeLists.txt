@@ -23,6 +23,7 @@ add_library(bitcoinkernel
   ../coins.cpp
   ../coins_sharded.cpp
   ../coinsdb_io.cpp
+  ../coinsdb_table.cpp
   ../compressor.cpp
   ../consensus/merkle.cpp
   ../consensus/tx_check.cpp
