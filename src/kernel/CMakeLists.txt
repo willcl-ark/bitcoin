@@ -22,6 +22,7 @@ add_library(bitcoinkernel
   ../chain.cpp
   ../coins.cpp
   ../coins_sharded.cpp
+  ../coinsdb_hashed.cpp
   ../coinsdb_io.cpp
   ../coinsdb_table.cpp
   ../compressor.cpp

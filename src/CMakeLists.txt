@@ -195,6 +195,7 @@ add_library(bitcoin_node STATIC EXCLUDE_FROM_ALL
   bip324.cpp
   blockencodings.cpp
   blockfilter.cpp
+  coinsdb_hashed.cpp
   coinsdb_io.cpp
   coinsdb_table.cpp
   consensus/tx_verify.cpp
