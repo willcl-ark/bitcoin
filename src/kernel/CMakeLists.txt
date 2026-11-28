@@ -22,6 +22,7 @@ add_library(bitcoinkernel
   ../chain.cpp
   ../coins.cpp
   ../coins_sharded.cpp
+  ../coinsdb_io.cpp
   ../compressor.cpp
   ../consensus/merkle.cpp
   ../consensus/tx_check.cpp
@@ -107,7 +108,10 @@ target_link_libraries(bitcoinkernel
     Boost::headers
 )
 
-target_include_directories(bitcoinkernel PRIVATE $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/src/leveldb/include>)
+target_include_directories(bitcoinkernel PRIVATE
+  $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/src/crc32c/include>
+  $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/src/leveldb/include>
+)
 
 # Add a convenience libbitcoinkernel target as a synonym for bitcoinkernel.
 add_custom_target(libbitcoinkernel)
