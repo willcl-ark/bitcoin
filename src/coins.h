@@ -403,6 +403,10 @@ public:
 
     //! Estimate database size
     virtual size_t EstimateSize() const = 0;
+
+    //! Whether this backend benefits from entries streamed in LevelDB key order.
+    //! Hash-bucketed backends override this to return false so ShardedCoinsView skips sorting.
+    virtual bool NeedsSortedBatchWrites() const noexcept { return true; }
 };
 
 /** Noop coins view. */
@@ -456,6 +460,7 @@ public:
         base->BatchWriteEntries(dirty_count, total_count, block_hash, emit_entries);
     }
     size_t EstimateSize() const override { return base->EstimateSize(); }
+    bool NeedsSortedBatchWrites() const noexcept override { return base->NeedsSortedBatchWrites(); }
 };
 
 

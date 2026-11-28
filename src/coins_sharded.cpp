@@ -890,36 +890,39 @@ void ShardedCoinsView::Flush(bool reallocate_cache, ThreadPool* pool)
         }
     }
 
-    // Sort dirty entries within each shard in exact LevelDB key order.
-    auto sort_shard = [&](size_t s) {
-        const Shard& shard = m_shards[s];
-        std::shared_lock lock{shard.mutex};
-        auto& list = shard_dirty[s];
-        std::sort(list.begin(), list.end(), [&](uint32_t a, uint32_t b) noexcept {
-            return CompareOutPointsLevelDBOrder(shard.KeyAt(a), shard.KeyAt(b));
-        });
-    };
-
-    if (pool && pool->WorkersCount() > 0 && total_dirty >= 4096 && non_empty_shards.size() >= 4) {
-        std::atomic<size_t> next_idx{0};
-        const size_t num_helpers = std::min(pool->WorkersCount(), non_empty_shards.size() - 1);
-        auto worker_fn = [&]() noexcept {
-            while (true) {
-                const size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
-                if (i >= non_empty_shards.size()) break;
-                sort_shard(non_empty_shards[i]);
-            }
+    // Sort dirty entries within each shard in exact LevelDB key order when the backing
+    // view requires sorted input; hash-bucketed backends scatter directly in O(N).
+    if (base->NeedsSortedBatchWrites()) {
+        auto sort_shard = [&](size_t s) {
+            const Shard& shard = m_shards[s];
+            std::shared_lock lock{shard.mutex};
+            auto& list = shard_dirty[s];
+            std::sort(list.begin(), list.end(), [&](uint32_t a, uint32_t b) noexcept {
+                return CompareOutPointsLevelDBOrder(shard.KeyAt(a), shard.KeyAt(b));
+            });
         };
-        std::vector<std::function<void()>> tasks(num_helpers, worker_fn);
-        if (auto futures = pool->SubmitPriority(std::move(tasks))) {
-            worker_fn();
-            for (auto& f : *futures) f.get();
+
+        if (pool && pool->WorkersCount() > 0 && total_dirty >= 4096 && non_empty_shards.size() >= 4) {
+            std::atomic<size_t> next_idx{0};
+            const size_t num_helpers = std::min(pool->WorkersCount(), non_empty_shards.size() - 1);
+            auto worker_fn = [&]() noexcept {
+                while (true) {
+                    const size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= non_empty_shards.size()) break;
+                    sort_shard(non_empty_shards[i]);
+                }
+            };
+            std::vector<std::function<void()>> tasks(num_helpers, worker_fn);
+            if (auto futures = pool->SubmitPriority(std::move(tasks))) {
+                worker_fn();
+                for (auto& f : *futures) f.get();
+            } else {
+                worker_fn();
+            }
         } else {
-            worker_fn();
-        }
-    } else {
-        for (size_t s : non_empty_shards) {
-            sort_shard(s);
+            for (size_t s : non_empty_shards) {
+                sort_shard(s);
+            }
         }
     }
 
@@ -1002,35 +1005,37 @@ void ShardedCoinsView::Sync(ThreadPool* pool)
         }
     }
 
-    auto sort_shard = [&](size_t s) {
-        const Shard& shard = m_shards[s];
-        std::shared_lock lock{shard.mutex};
-        auto& list = shard_dirty[s];
-        std::sort(list.begin(), list.end(), [&](uint32_t a, uint32_t b) noexcept {
-            return CompareOutPointsLevelDBOrder(shard.KeyAt(a), shard.KeyAt(b));
-        });
-    };
-
-    if (pool && pool->WorkersCount() > 0 && total_dirty >= 4096 && emit_shards.size() >= 4) {
-        std::atomic<size_t> next_idx{0};
-        const size_t num_helpers = std::min(pool->WorkersCount(), emit_shards.size() - 1);
-        auto worker_fn = [&]() noexcept {
-            while (true) {
-                const size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
-                if (i >= emit_shards.size()) break;
-                sort_shard(emit_shards[i]);
-            }
+    if (base->NeedsSortedBatchWrites()) {
+        auto sort_shard = [&](size_t s) {
+            const Shard& shard = m_shards[s];
+            std::shared_lock lock{shard.mutex};
+            auto& list = shard_dirty[s];
+            std::sort(list.begin(), list.end(), [&](uint32_t a, uint32_t b) noexcept {
+                return CompareOutPointsLevelDBOrder(shard.KeyAt(a), shard.KeyAt(b));
+            });
         };
-        std::vector<std::function<void()>> tasks(num_helpers, worker_fn);
-        if (auto futures = pool->SubmitPriority(std::move(tasks))) {
-            worker_fn();
-            for (auto& f : *futures) f.get();
+
+        if (pool && pool->WorkersCount() > 0 && total_dirty >= 4096 && emit_shards.size() >= 4) {
+            std::atomic<size_t> next_idx{0};
+            const size_t num_helpers = std::min(pool->WorkersCount(), emit_shards.size() - 1);
+            auto worker_fn = [&]() noexcept {
+                while (true) {
+                    const size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= emit_shards.size()) break;
+                    sort_shard(emit_shards[i]);
+                }
+            };
+            std::vector<std::function<void()>> tasks(num_helpers, worker_fn);
+            if (auto futures = pool->SubmitPriority(std::move(tasks))) {
+                worker_fn();
+                for (auto& f : *futures) f.get();
+            } else {
+                worker_fn();
+            }
         } else {
-            worker_fn();
-        }
-    } else {
-        for (size_t s : emit_shards) {
-            sort_shard(s);
+            for (size_t s : emit_shards) {
+                sort_shard(s);
+            }
         }
     }
 

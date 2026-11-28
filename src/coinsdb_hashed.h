@@ -165,7 +165,7 @@ public:
         const uint256& block_hash,
         const std::function<void(CoinsWriteSink&)>& emit_entries) override EXCLUSIVE_LOCKS_REQUIRED(!m_write_mutex);
     size_t EstimateSize() const override;
-    bool NeedsSortedBatchWrites() const noexcept { return false; }
+    bool NeedsSortedBatchWrites() const noexcept override { return false; }
 
     /** Create an O(1) snapshot cursor scanning all live coins sequentially. */
     [[nodiscard]] std::unique_ptr<CCoinsViewCursor> Cursor() const;

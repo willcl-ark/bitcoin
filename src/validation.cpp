@@ -11,6 +11,7 @@
 #include <chain.h>
 #include <checkqueue.h>
 #include <clientversion.h>
+#include <coinsdb_hashed.h>
 #include <consensus/amount.h>
 #include <consensus/consensus.h>
 #include <consensus/merkle.h>
@@ -6658,6 +6659,17 @@ Chainstate& ChainstateManager::InitializeChainstate(CTxMemPool* mempool)
     }
 
     std::string path_str = fs::PathToString(db_path);
+    if (coinsdb::HashedCoinsViewDB::ExistsAt(db_path)) {
+        LogInfo("Removing hashed coinsdb dir at %s\n", path_str);
+        coinsdb::HashedCoinsViewDB::Destroy(db_path);
+        std::error_code ec;
+        fs::remove(db_path, ec);
+        if (ec) {
+            LogError("Failed to remove hashed coinsdb dir %s: %s", path_str, ec.message());
+        }
+        return !fs::exists(db_path);
+    }
+
     LogInfo("Removing leveldb dir at %s\n", path_str);
 
     // We have to destruct before this call leveldb::DB in order to release the db

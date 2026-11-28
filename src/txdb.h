@@ -26,12 +26,28 @@
 class COutPoint;
 class uint256;
 
+namespace coinsdb {
+class HashedCoinsViewDB;
+} // namespace coinsdb
+
+//! Chainstate UTXO database backend selection.
+enum class CoinsDBBackend : uint8_t {
+    //! Auto-detect existing database format on disk (defaulting to LevelDB for fresh dirs).
+    AUTO,
+    //! Traditional LevelDB backend.
+    LEVELDB,
+    //! Custom 2-level sharded hash-table backend.
+    HASHED,
+};
+
 //! User-controlled performance and debug options.
 struct CoinsViewOptions {
     //! Maximum database write batch size in bytes.
     uint64_t batch_write_bytes{DEFAULT_DB_CACHE_BATCH};
     //! If non-zero, randomly exit when the database is flushed with (1/ratio) probability.
     int simulate_crash_ratio{0};
+    //! Backend storage engine for chainstate/.
+    CoinsDBBackend backend{CoinsDBBackend::AUTO};
 };
 
 /** CCoinsView backed by the coin database (chainstate/) */
@@ -45,6 +61,8 @@ protected:
     //! Pins m_db alive for concurrent off-cs_main readers while allowing ResizeCache() to reopen it safely.
     mutable std::shared_mutex m_db_rw_mutex;
     std::unique_ptr<CDBWrapper> m_db;
+    //! Non-null when using the custom hashed coinsdb backend instead of LevelDB.
+    std::unique_ptr<coinsdb::HashedCoinsViewDB> m_hashed_db;
     //! False while the underlying LevelDB contains zero DB_COIN entries, allowing
     //! concurrent readers to short-circuit empty-DB misses without LevelDB lock contention.
     std::atomic<bool> m_has_coins{true};
@@ -70,6 +88,7 @@ public:
     //! Whether an unsupported database format is used.
     bool NeedsUpgrade();
     size_t EstimateSize() const override;
+    bool NeedsSortedBatchWrites() const noexcept override;
 
     //! Dynamically alter the underlying leveldb cache size.
     void ResizeCache(size_t new_cache_size) EXCLUSIVE_LOCKS_REQUIRED(cs_main, !m_db_mutex);

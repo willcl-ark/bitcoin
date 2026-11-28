@@ -6,6 +6,7 @@
 #include <txdb.h>
 
 #include <coins.h>
+#include <coinsdb_hashed.h>
 #include <dbwrapper.h>
 #include <logging/timer.h>
 #include <primitives/transaction.h>
@@ -23,6 +24,7 @@
 #include <exception>
 #include <future>
 #include <iterator>
+#include <system_error>
 #include <utility>
 
 static constexpr uint8_t DB_COIN{'C'};
@@ -36,6 +38,7 @@ static constexpr size_t WARN_FLUSH_COINS_COUNT{10'000'000};
 
 bool CCoinsViewDB::NeedsUpgrade()
 {
+    if (m_hashed_db) return false;
     std::shared_lock rw_lock{m_db_rw_mutex};
     std::unique_ptr<CDBIterator> cursor{m_db->NewIterator()};
     // DB_COINS was deprecated in v0.15.0, commit
@@ -54,13 +57,67 @@ struct CoinEntry {
     SERIALIZE_METHODS(CoinEntry, obj) { READWRITE(obj.key, obj.outpoint->hash, VARINT(obj.outpoint->n)); }
 };
 
+bool ResolveUseHashedBackend(const DBParams& db_params, CoinsDBBackend requested)
+{
+    if (db_params.memory_only) {
+        return requested == CoinsDBBackend::HASHED;
+    }
+
+    if (db_params.wipe_data) {
+        const bool use_hashed = (requested == CoinsDBBackend::HASHED);
+        if (use_hashed) {
+            (void)DestroyDB(fs::PathToString(db_params.path));
+        } else {
+            coinsdb::HashedCoinsViewDB::Destroy(db_params.path);
+        }
+        return use_hashed;
+    }
+
+    std::error_code ec;
+    const bool has_hashed = coinsdb::HashedCoinsViewDB::ExistsAt(db_params.path);
+    const bool has_leveldb = std::filesystem::exists((db_params.path / "CURRENT").std_path(), ec);
+
+    switch (requested) {
+    case CoinsDBBackend::AUTO:
+        if (has_hashed && has_leveldb) {
+            throw dbwrapper_error(strprintf(
+                "Chainstate directory %s contains both LevelDB and hashed coins database files; restart with -reindex-chainstate",
+                fs::PathToString(db_params.path)));
+        }
+        return has_hashed;
+    case CoinsDBBackend::HASHED:
+        if (has_leveldb && !has_hashed) {
+            throw dbwrapper_error(strprintf(
+                "Chainstate directory %s contains a LevelDB coins database; restart with -reindex-chainstate to switch to -coinsdb=hashed",
+                fs::PathToString(db_params.path)));
+        }
+        return true;
+    case CoinsDBBackend::LEVELDB:
+        if (has_hashed && !has_leveldb) {
+            throw dbwrapper_error(strprintf(
+                "Chainstate directory %s contains a hashed coins database; restart with -reindex-chainstate to switch to -coinsdb=leveldb",
+                fs::PathToString(db_params.path)));
+        }
+        return false;
+    }
+    AssertUnreachable();
+}
+
 } // namespace
 
 CCoinsViewDB::CCoinsViewDB(DBParams db_params, CoinsViewOptions options) :
     m_db_params{std::move(db_params)},
-    m_options{std::move(options)},
-    m_db{std::make_unique<CDBWrapper>(m_db_params)}
+    m_options{std::move(options)}
 {
+    if (ResolveUseHashedBackend(m_db_params, m_options.backend)) {
+        coinsdb::HashedCoinsViewOptions hashed_opts;
+        hashed_opts.simulate_crash_ratio = m_options.simulate_crash_ratio;
+        m_hashed_db = std::make_unique<coinsdb::HashedCoinsViewDB>(m_db_params, hashed_opts);
+        m_has_coins.store(true, std::memory_order_release);
+        return;
+    }
+
+    m_db = std::make_unique<CDBWrapper>(m_db_params);
     bool has_coins = false;
     if (!m_db_params.wipe_data) {
         std::unique_ptr<CDBIterator> cursor{m_db->NewIterator()};
@@ -86,6 +143,7 @@ CCoinsViewDB::~CCoinsViewDB()
 
 void CCoinsViewDB::ResizeCache(size_t new_cache_size)
 {
+    if (m_hashed_db) return;
     // We can't do this operation with an in-memory DB since we'll lose all the coins upon
     // reset.
     if (!m_db_params.memory_only) {
@@ -102,6 +160,7 @@ void CCoinsViewDB::ResizeCache(size_t new_cache_size)
 
 std::optional<Coin> CCoinsViewDB::GetCoin(const COutPoint& outpoint) const
 {
+    if (m_hashed_db) return m_hashed_db->GetCoin(outpoint);
     if (!m_has_coins.load(std::memory_order_acquire)) return std::nullopt;
     std::shared_lock rw_lock{m_db_rw_mutex};
     Coin coin;
@@ -126,17 +185,20 @@ std::optional<Coin> CCoinsViewDB::GetCoin(const COutPoint& outpoint) const
 
 std::optional<Coin> CCoinsViewDB::PeekCoin(const COutPoint& outpoint) const
 {
+    if (m_hashed_db) return m_hashed_db->PeekCoin(outpoint);
     return GetCoin(outpoint);
 }
 
 bool CCoinsViewDB::HaveCoin(const COutPoint& outpoint) const
 {
+    if (m_hashed_db) return m_hashed_db->HaveCoin(outpoint);
     if (!m_has_coins.load(std::memory_order_acquire)) return false;
     std::shared_lock rw_lock{m_db_rw_mutex};
     return m_db->Exists(CoinEntry(&outpoint));
 }
 
 uint256 CCoinsViewDB::GetBestBlock() const {
+    if (m_hashed_db) return m_hashed_db->GetBestBlock();
     std::shared_lock rw_lock{m_db_rw_mutex};
     uint256 hashBestChain;
     if (!m_db->Read(DB_BEST_BLOCK, hashBestChain))
@@ -145,6 +207,7 @@ uint256 CCoinsViewDB::GetBestBlock() const {
 }
 
 std::vector<uint256> CCoinsViewDB::GetHeadBlocks() const {
+    if (m_hashed_db) return m_hashed_db->GetHeadBlocks();
     std::shared_lock rw_lock{m_db_rw_mutex};
     std::vector<uint256> vhashHeadBlocks;
     if (!m_db->Read(DB_HEAD_BLOCKS, vhashHeadBlocks)) {
@@ -159,6 +222,10 @@ void CCoinsViewDB::BatchWriteEntries(
     const uint256& block_hash,
     const std::function<void(CoinsWriteSink&)>& emit_entries)
 {
+    if (m_hashed_db) {
+        m_hashed_db->BatchWriteEntries(dirty_count, total_count, block_hash, emit_entries);
+        return;
+    }
     std::shared_lock rw_lock{m_db_rw_mutex};
     CDBBatch batch(*m_db);
     assert(!block_hash.IsNull());
@@ -268,12 +335,19 @@ void CCoinsViewDB::BatchWrite(CoinsViewCacheCursor& cursor, const uint256& block
 
 size_t CCoinsViewDB::EstimateSize() const
 {
+    if (m_hashed_db) return m_hashed_db->EstimateSize();
     std::shared_lock rw_lock{m_db_rw_mutex};
     return m_db->EstimateSize(DB_COIN, uint8_t(DB_COIN + 1));
 }
 
+bool CCoinsViewDB::NeedsSortedBatchWrites() const noexcept
+{
+    return m_hashed_db == nullptr;
+}
+
 std::optional<std::string> CCoinsViewDB::GetDBProperty(const std::string& property)
 {
+    if (m_hashed_db) return m_hashed_db->GetDBProperty(property);
     std::shared_lock rw_lock{m_db_rw_mutex};
     return m_db->GetProperty(property);
 }
@@ -285,6 +359,10 @@ std::shared_future<void> CCoinsViewDB::CompactFullAsync()
     m_compaction = std::async(std::launch::async, [this] {
         try {
             util::ThreadRename("utxocompact");
+            if (m_hashed_db) {
+                m_hashed_db->CompactFull();
+                return;
+            }
             LOCK(m_db_mutex);
             std::shared_lock rw_lock{m_db_rw_mutex};
 
@@ -323,6 +401,7 @@ private:
 
 std::unique_ptr<CCoinsViewCursor> CCoinsViewDB::Cursor() const
 {
+    if (m_hashed_db) return m_hashed_db->Cursor();
     std::shared_lock rw_lock{m_db_rw_mutex};
     uint256 best_block;
     if (!m_db->Read(DB_BEST_BLOCK, best_block)) {

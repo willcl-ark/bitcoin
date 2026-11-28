@@ -5,12 +5,24 @@
 #include <node/coins_view_args.h>
 
 #include <common/args.h>
+#include <tinyformat.h>
 #include <txdb.h>
+#include <util/translation.h>
 
 namespace node {
-void ReadCoinsViewArgs(const ArgsManager& args, CoinsViewOptions& options)
+util::Result<void> ReadCoinsViewArgs(const ArgsManager& args, CoinsViewOptions& options)
 {
     if (auto value = args.GetIntArg("-dbbatchsize")) options.batch_write_bytes = *value;
     if (auto value = args.GetIntArg("-dbcrashratio")) options.simulate_crash_ratio = *value;
+    if (auto value = args.GetArg("-coinsdb")) {
+        if (*value == "leveldb") {
+            options.backend = CoinsDBBackend::LEVELDB;
+        } else if (*value == "hashed") {
+            options.backend = CoinsDBBackend::HASHED;
+        } else {
+            return util::Error{Untranslated(strprintf("Invalid -coinsdb value '%s' (expected 'leveldb' or 'hashed')", *value))};
+        }
+    }
+    return {};
 }
 } // namespace node
