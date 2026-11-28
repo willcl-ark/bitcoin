@@ -16,6 +16,7 @@
 #include <util/byte_units.h>
 #include <util/check.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -87,7 +88,7 @@ void VerifySnapshotCursor(
 /**
  * Differential oracle fuzz target comparing HashedCoinsViewDB (in-memory FileStore)
  * against CCoinsViewCache across L0 appends, L0 consolidation, L1 k-way merges,
- * >512 B script blobs, spooled flushes, CompactFull(), and snapshot Cursor().
+ * >512 B script blobs, grouped streaming and ungrouped flushes, CompactFull(), and snapshot Cursor().
  */
 FUZZ_TARGET(coinsdb_hashed)
 {
@@ -98,7 +99,6 @@ FUZZ_TARGET(coinsdb_hashed)
     coinsdb::HashedCoinsViewOptions opts;
     opts.min_l1_merge_bytes = 8 * 1024;
     opts.max_l0_runs = 3;
-    opts.spool_threshold_bytes = 20 * 1024;
     opts.deterministic_keys = true;
 
     coinsdb::HashedCoinsViewDB db{
@@ -142,6 +142,14 @@ FUZZ_TARGET(coinsdb_hashed)
                     }
                 }
 
+                const bool grouped = provider.ConsumeBool();
+                if (grouped) {
+                    std::stable_sort(ops.begin(), ops.end(), [](const Op& a, const Op& b) noexcept {
+                        return coinsdb::OutPointHasher::ShardForOutPoint(a.outpoint) <
+                               coinsdb::OutPointHasher::ShardForOutPoint(b.outpoint);
+                    });
+                }
+
                 db.BatchWriteEntries(ops.size(), oracle_map.size() + ops.size(), tip, [&](CoinsWriteSink& sink) {
                     for (const auto& op : ops) {
                         if (op.is_erase) {
@@ -150,7 +158,7 @@ FUZZ_TARGET(coinsdb_hashed)
                             sink.Write(op.outpoint, op.coin);
                         }
                     }
-                });
+                }, grouped);
 
                 for (const auto& op : ops) {
                     if (op.is_erase) {

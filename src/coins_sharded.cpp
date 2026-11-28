@@ -926,7 +926,7 @@ void ShardedCoinsView::Flush(bool reallocate_cache, ThreadPool* pool)
         }
     }
 
-    // Stream sorted entries to base BEFORE clearing any shard so readers never see missing data on failure.
+    // Stream entries in ascending txid[0] shard order BEFORE clearing any shard so readers never see missing data on failure.
     base->BatchWriteEntries(total_dirty, total_entries, block_hash, [&](CoinsWriteSink& sink) {
         for (size_t s : non_empty_shards) {
             const Shard& shard = m_shards[s];
@@ -946,7 +946,7 @@ void ShardedCoinsView::Flush(bool reallocate_cache, ThreadPool* pool)
                 }
             }
         }
-    });
+    }, /*txid_prefix_grouped=*/true);
 
     // LevelDB write succeeded; clear all shards, then advance flush epoch so no reader
     // can observe the new epoch while stale pre-flush entries still exist in any shard.
@@ -1039,7 +1039,7 @@ void ShardedCoinsView::Sync(ThreadPool* pool)
         }
     }
 
-    // Stream dirty writes to base BEFORE mutating flags or erasing tombstones.
+    // Stream dirty writes in ascending txid[0] shard order BEFORE mutating flags or erasing tombstones.
     base->BatchWriteEntries(total_dirty, total_entries, block_hash, [&](CoinsWriteSink& sink) {
         for (size_t s : emit_shards) {
             const Shard& shard = m_shards[s];
@@ -1059,7 +1059,7 @@ void ShardedCoinsView::Sync(ThreadPool* pool)
                 }
             }
         }
-    });
+    }, /*txid_prefix_grouped=*/true);
 
     // Drain dirty lists: clean live entries and backward-shift delete flushed tombstones.
     for (size_t s : touched_shards) {

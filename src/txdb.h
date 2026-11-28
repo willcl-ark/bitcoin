@@ -81,7 +81,8 @@ public:
         size_t dirty_count,
         size_t total_count,
         const uint256& block_hash,
-        const std::function<void(CoinsWriteSink&)>& emit_entries) override;
+        const std::function<void(CoinsWriteSink&)>& emit_entries,
+        bool txid_prefix_grouped = false) override;
     //! Get a cursor to iterate over the whole state.
     std::unique_ptr<CCoinsViewCursor> Cursor() const;
 

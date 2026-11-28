@@ -220,10 +220,11 @@ void CCoinsViewDB::BatchWriteEntries(
     size_t dirty_count,
     size_t total_count,
     const uint256& block_hash,
-    const std::function<void(CoinsWriteSink&)>& emit_entries)
+    const std::function<void(CoinsWriteSink&)>& emit_entries,
+    bool txid_prefix_grouped)
 {
     if (m_hashed_db) {
-        m_hashed_db->BatchWriteEntries(dirty_count, total_count, block_hash, emit_entries);
+        m_hashed_db->BatchWriteEntries(dirty_count, total_count, block_hash, emit_entries, txid_prefix_grouped);
         return;
     }
     std::shared_lock rw_lock{m_db_rw_mutex};

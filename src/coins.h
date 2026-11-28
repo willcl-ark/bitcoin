@@ -395,11 +395,15 @@ public:
     //! Stream a bulk modification directly through a CoinsWriteSink.
     //! Backends that write directly to disk (such as CCoinsViewDB) override this to avoid
     //! intermediate CCoinsMap copies.
+    //! When `txid_prefix_grouped` is true, emitted entries are guaranteed to arrive in
+    //! monotonically non-decreasing `outpoint.hash.data()[0]` order, allowing sharded
+    //! backends to process and release one shard at a time without buffering or spooling.
     virtual void BatchWriteEntries(
         size_t dirty_count,
         size_t total_count,
         const uint256& block_hash,
-        const std::function<void(CoinsWriteSink&)>& emit_entries);
+        const std::function<void(CoinsWriteSink&)>& emit_entries,
+        bool txid_prefix_grouped = false);
 
     //! Estimate database size
     virtual size_t EstimateSize() const = 0;
@@ -430,7 +434,7 @@ public:
     {
         for (auto it{cursor.Begin()}; it != cursor.End(); it = cursor.NextAndMaybeErase(*it)) { }
     }
-    void BatchWriteEntries(size_t, size_t, const uint256&, const std::function<void(CoinsWriteSink&)>&) override {}
+    void BatchWriteEntries(size_t, size_t, const uint256&, const std::function<void(CoinsWriteSink&)>&, bool = false) override {}
     size_t EstimateSize() const override { return 0; }
 };
 
@@ -455,9 +459,10 @@ public:
         size_t dirty_count,
         size_t total_count,
         const uint256& block_hash,
-        const std::function<void(CoinsWriteSink&)>& emit_entries) override
+        const std::function<void(CoinsWriteSink&)>& emit_entries,
+        bool txid_prefix_grouped = false) override
     {
-        base->BatchWriteEntries(dirty_count, total_count, block_hash, emit_entries);
+        base->BatchWriteEntries(dirty_count, total_count, block_hash, emit_entries, txid_prefix_grouped);
     }
     size_t EstimateSize() const override { return base->EstimateSize(); }
     bool NeedsSortedBatchWrites() const noexcept override { return base->NeedsSortedBatchWrites(); }
@@ -527,9 +532,10 @@ public:
         size_t dirty_count,
         size_t total_count,
         const uint256& block_hash,
-        const std::function<void(CoinsWriteSink&)>& emit_entries) override
+        const std::function<void(CoinsWriteSink&)>& emit_entries,
+        bool txid_prefix_grouped = false) override
     {
-        CCoinsView::BatchWriteEntries(dirty_count, total_count, block_hash, emit_entries);
+        CCoinsView::BatchWriteEntries(dirty_count, total_count, block_hash, emit_entries, txid_prefix_grouped);
     }
 
     /**

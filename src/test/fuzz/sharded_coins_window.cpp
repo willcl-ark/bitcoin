@@ -65,7 +65,8 @@ public:
         size_t,
         size_t,
         const uint256& block_hash,
-        const std::function<void(CoinsWriteSink&)>& emit_entries) override
+        const std::function<void(CoinsWriteSink&)>& emit_entries,
+        bool = false) override
     {
         struct Sink final : CoinsWriteSink {
             FuzzBackingView& self;

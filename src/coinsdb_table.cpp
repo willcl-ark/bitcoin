@@ -10,6 +10,7 @@
 #include <span.h>
 #include <streams.h>
 #include <tinyformat.h>
+#include <util/check.h>
 #include <util/overflow.h>
 
 #include <algorithm>
@@ -34,37 +35,22 @@ uint32_t BlobCrcSeed(uint32_t shard_id, uint64_t blob_rel_offset, uint64_t gener
     return Crc32c(buf);
 }
 
-void AppendVarInt32(std::vector<std::byte>& out, uint32_t n)
-{
-    std::vector<unsigned char> tmp;
-    VectorWriter w{tmp, 0};
-    w << VARINT(n);
-    const auto sp = std::as_bytes(std::span{tmp});
-    out.insert(out.end(), sp.begin(), sp.end());
-}
+//! Zero-allocation adapter appending serialized Bitcoin Core objects directly into a std::vector<std::byte>.
+struct ByteVecWriter {
+    std::vector<std::byte>& dst;
 
-void EncodeInlineCoinPayload(const Coin& coin, std::vector<std::byte>& out)
-{
-    std::vector<unsigned char> tmp;
-    tmp.reserve(64);
-    VectorWriter w{tmp, 0};
-    uint32_t height = coin.nHeight;
-    w << VARINT(height) << Using<TxOutCompression>(coin.out);
-    const auto sp = std::as_bytes(std::span{tmp});
-    out.assign(sp.begin(), sp.end());
-}
+    void write(std::span<const std::byte> src)
+    {
+        dst.insert(dst.end(), src.begin(), src.end());
+    }
 
-void EncodeBlobCoinPrefix(const Coin& coin, std::vector<std::byte>& out)
-{
-    std::vector<unsigned char> tmp;
-    tmp.reserve(16);
-    VectorWriter w{tmp, 0};
-    uint32_t height = coin.nHeight;
-    CAmount value = coin.out.nValue;
-    w << VARINT(height) << Using<AmountCompression>(value);
-    const auto sp = std::as_bytes(std::span{tmp});
-    out.assign(sp.begin(), sp.end());
-}
+    template <typename T>
+    ByteVecWriter& operator<<(const T& obj)
+    {
+        ::Serialize(*this, obj);
+        return *this;
+    }
+};
 
 bool ValidEntryFlags(uint8_t flags) noexcept
 {
@@ -189,20 +175,27 @@ void FinalizePage(
     WriteLE32(page.data(), crc);
 }
 
-//! Intermediate entry representation carried through k-way MergeShard() without decompressing scripts.
-struct RawEntry {
+//! Zero-allocation metadata pointing directly into a decoded 4 KiB page payload buffer during merges.
+struct PageEntryMeta {
     uint64_t hash{0};
     COutPoint outpoint;
+    uint16_t record_off{0}; //!< Offset in page_payload of [txid][VARINT(vout)][flags][value_prefix]
+    uint16_t record_len{0}; //!< Length of serialized page record (for blob entries, excludes trailing 12B blob_ref)
     uint8_t flags{0};
-    //! For inline LIVE: [VARINT(height) + TxOutCompression(out)].
-    //! For blob LIVE: [VARINT(height) + AmountCompression(nValue)].
-    //! For TOMBSTONE: empty.
-    std::vector<std::byte> value_prefix;
-    const HashTableFile* source_blob_file{nullptr};
     uint64_t source_blob_offset{0};
     uint32_t source_blob_len{0};
-    std::vector<std::byte> new_blob_script;
 };
+
+inline int CompareKey(
+    uint64_t ha, const std::byte* txid_a, uint32_t vout_a,
+    uint64_t hb, const std::byte* txid_b, uint32_t vout_b) noexcept
+{
+    if (ha != hb) return ha < hb ? -1 : 1;
+    const int cmp = std::memcmp(txid_a, txid_b, 32);
+    if (cmp != 0) return cmp;
+    if (vout_a != vout_b) return vout_a < vout_b ? -1 : 1;
+    return 0;
+}
 
 bool KeyLess(uint64_t ha, const COutPoint& oa, uint64_t hb, const COutPoint& ob) noexcept
 {
@@ -214,7 +207,8 @@ bool DecodePageEntriesForMerge(
     const HashTableFile& src_file,
     uint32_t page_id,
     const OutPointHasher& hasher,
-    std::vector<RawEntry>& out,
+    std::array<std::byte, PAGE_PAYLOAD_BYTES>& page_payload,
+    std::vector<PageEntryMeta>& out,
     std::string& err)
 {
     out.clear();
@@ -225,17 +219,17 @@ bool DecodePageEntriesForMerge(
         return false;
     }
 
-    std::array<std::byte, PAGE_PAYLOAD_BYTES> payload{};
     if (used_bytes > 0) {
-        std::memcpy(payload.data(), raw.data() + PAGE_HEADER_BYTES, used_bytes);
-        XorObfuscate(std::span{payload}.first(used_bytes), src_file.ObfuscationKey(), 0);
+        std::memcpy(page_payload.data(), raw.data() + PAGE_HEADER_BYTES, used_bytes);
+        XorObfuscate(std::span{page_payload}.first(used_bytes), src_file.ObfuscationKey(), 0);
     }
 
-    SpanReader r{std::span<const std::byte>{payload.data(), used_bytes}};
+    SpanReader r{std::span<const std::byte>{page_payload.data(), used_bytes}};
     out.reserve(entry_count);
 
     for (uint16_t i = 0; i < entry_count; ++i) {
-        RawEntry e;
+        PageEntryMeta e;
+        const std::byte* rec_start = r.data();
         try {
             r >> e.outpoint.hash >> VARINT(e.outpoint.n) >> e.flags;
         } catch (const std::exception& ex) {
@@ -249,9 +243,9 @@ bool DecodePageEntriesForMerge(
             return false;
         }
 
-        const std::byte* val_start = r.data();
         if (e.flags & ENTRY_TOMBSTONE) {
-            // No value bytes.
+            e.record_off = static_cast<uint16_t>(rec_start - page_payload.data());
+            e.record_len = static_cast<uint16_t>(r.data() - rec_start);
         } else if (e.flags & ENTRY_BLOB_SCRIPT) {
             try {
                 uint32_t height{0};
@@ -260,8 +254,8 @@ bool DecodePageEntriesForMerge(
                 const std::byte* prefix_end = r.data();
                 std::array<std::byte, 12> blob_ref{};
                 r.read(blob_ref);
-                e.value_prefix.assign(val_start, prefix_end);
-                e.source_blob_file = &src_file;
+                e.record_off = static_cast<uint16_t>(rec_start - page_payload.data());
+                e.record_len = static_cast<uint16_t>(prefix_end - rec_start);
                 e.source_blob_offset = ReadLE64(blob_ref.data());
                 e.source_blob_len = ReadLE32(blob_ref.data() + 8);
             } catch (const std::exception& ex) {
@@ -271,8 +265,8 @@ bool DecodePageEntriesForMerge(
             }
         } else {
             if (!SkipEntryValue(r, e.flags, err)) return false;
-            const std::byte* val_end = r.data();
-            e.value_prefix.assign(val_start, val_end);
+            e.record_off = static_cast<uint16_t>(rec_start - page_payload.data());
+            e.record_len = static_cast<uint16_t>(r.data() - rec_start);
         }
 
         e.hash = hasher.Hash(e.outpoint);
@@ -280,7 +274,7 @@ bool DecodePageEntriesForMerge(
             err = strprintf("unsorted or duplicate entry in %s page %u", src_file.Filename(), page_id);
             return false;
         }
-        out.push_back(std::move(e));
+        out.push_back(e);
     }
 
     if (!r.empty()) {
@@ -291,6 +285,76 @@ bool DecodePageEntriesForMerge(
 }
 
 } // namespace
+
+void FlatBatch::AddWrite(uint64_t hash, const COutPoint& outpoint, const Coin& coin)
+{
+    Assert(!coin.IsSpent());
+    const uint64_t start = data.size();
+    data.insert(data.end(), outpoint.hash.begin(), outpoint.hash.end());
+    ByteVecWriter w{data};
+    uint32_t vout = outpoint.n;
+    w << VARINT(vout);
+
+    const bool is_blob = coin.out.scriptPubKey.size() > INLINE_SCRIPT_MAX;
+    const uint8_t flags = static_cast<uint8_t>(
+        ENTRY_LIVE |
+        (coin.fCoinBase ? ENTRY_COINBASE : 0) |
+        (is_blob ? ENTRY_BLOB_SCRIPT : 0));
+    data.push_back(std::byte{flags});
+
+    uint32_t height = coin.nHeight;
+    if (is_blob) {
+        CAmount val = coin.out.nValue;
+        w << VARINT(height) << Using<AmountCompression>(val);
+        const uint16_t page_bytes = static_cast<uint16_t>(data.size() - start);
+        const auto script_sp = std::as_bytes(std::span{coin.out.scriptPubKey});
+        data.insert(data.end(), script_sp.begin(), script_sp.end());
+        entries.push_back(Entry{
+            .hash = hash,
+            .offset = start,
+            .vout = outpoint.n,
+            .seq = static_cast<uint32_t>(entries.size()),
+            .blob_len = static_cast<uint32_t>(script_sp.size()),
+            .page_bytes = page_bytes,
+            .flags = flags,
+            .reserved = 0,
+        });
+    } else {
+        w << VARINT(height) << Using<TxOutCompression>(coin.out);
+        const uint16_t page_bytes = static_cast<uint16_t>(data.size() - start);
+        entries.push_back(Entry{
+            .hash = hash,
+            .offset = start,
+            .vout = outpoint.n,
+            .seq = static_cast<uint32_t>(entries.size()),
+            .blob_len = 0,
+            .page_bytes = page_bytes,
+            .flags = flags,
+            .reserved = 0,
+        });
+    }
+}
+
+void FlatBatch::AddErase(uint64_t hash, const COutPoint& outpoint)
+{
+    const uint64_t start = data.size();
+    data.insert(data.end(), outpoint.hash.begin(), outpoint.hash.end());
+    ByteVecWriter w{data};
+    uint32_t vout = outpoint.n;
+    w << VARINT(vout);
+    data.push_back(std::byte{ENTRY_TOMBSTONE});
+    const uint16_t page_bytes = static_cast<uint16_t>(data.size() - start);
+    entries.push_back(Entry{
+        .hash = hash,
+        .offset = start,
+        .vout = outpoint.n,
+        .seq = static_cast<uint32_t>(entries.size()),
+        .blob_len = 0,
+        .page_bytes = page_bytes,
+        .flags = ENTRY_TOMBSTONE,
+        .reserved = 0,
+    });
+}
 
 void PageIndex::Append(uint64_t first_entry_hash64)
 {
@@ -838,10 +902,7 @@ bool HashTableFile::DecodePageForScan(
     return true;
 }
 
-std::shared_ptr<const HashTableFile> MergeShard(const MergeParams& params, std::string& err)
-{
-    err.clear();
-
+struct TableMerger::Impl {
     // Streaming O(1)-RAM cursor over one sorted input HashTableFile.
     struct InputCursor {
         std::shared_ptr<const HashTableFile> file;
@@ -849,11 +910,12 @@ std::shared_ptr<const HashTableFile> MergeShard(const MergeParams& params, std::
         uint32_t next_page{0};
         uint32_t end_page{0};
         uint32_t filter_shard{ALL_SHARDS};
-        std::vector<RawEntry> page_entries;
+        std::array<std::byte, PAGE_PAYLOAD_BYTES> page_payload{};
+        std::vector<PageEntryMeta> page_entries;
         size_t pos{0};
         bool exhausted{false};
 
-        [[nodiscard]] const RawEntry& Current() const noexcept { return page_entries[pos]; }
+        [[nodiscard]] const PageEntryMeta& Current() const noexcept { return page_entries[pos]; }
 
         [[nodiscard]] bool Advance(const OutPointHasher& hasher, std::array<std::byte, BUCKET_BYTES>& read_buf, std::string& out_err)
         {
@@ -880,13 +942,12 @@ std::shared_ptr<const HashTableFile> MergeShard(const MergeParams& params, std::
                     return true;
                 }
                 if (!reader->Read(read_buf, out_err)) return false;
-                if (!DecodePageEntriesForMerge(read_buf, *file, next_page, hasher, page_entries, out_err)) {
+                if (!DecodePageEntriesForMerge(read_buf, *file, next_page, hasher, page_payload, page_entries, out_err)) {
                     return false;
                 }
                 ++next_page;
                 pos = 0;
                 if (!page_entries.empty()) {
-                    // Check pos == 0 against shard filter on the next iteration.
                     if (filter_shard != ALL_SHARDS) {
                         const uint32_t entry_shard = OutPointHasher::ShardForHash(page_entries[0].hash);
                         if (entry_shard < filter_shard) continue;
@@ -902,11 +963,377 @@ std::shared_ptr<const HashTableFile> MergeShard(const MergeParams& params, std::
         }
     };
 
+    MergeParams params;
     std::vector<InputCursor> inputs;
-    inputs.reserve(params.inputs.size());
     std::array<std::byte, BUCKET_BYTES> read_buf{};
-    uint64_t max_bloom_keys = params.incoming_ops.size();
+    BloomFilter bloom;
 
+    std::unique_ptr<SeqWriter> writer;
+    bool file_created{false};
+    bool finished{false};
+    int32_t last_fed_shard{-1};
+
+    PageIndex out_index;
+    std::vector<std::byte> blob_buffer;
+    std::vector<std::byte> winner_buf;
+
+    std::array<std::byte, BUCKET_BYTES> cur_page{};
+    uint32_t num_pages{0};
+    uint16_t cur_count{0};
+    uint16_t cur_used{0};
+
+    uint64_t total_entries{0};
+    uint64_t live_entries{0};
+    uint64_t live_payload_bytes{0};
+    uint64_t total_payload_bytes{0};
+
+    ~Impl()
+    {
+        if (!finished && file_created) {
+            CleanupOnFailure();
+        }
+    }
+
+    void CleanupOnFailure() noexcept
+    {
+        std::string ignored;
+        if (writer) {
+            (void)writer->Close(ignored);
+            writer.reset();
+        }
+        if (file_created && params.store && !params.output_filename.empty()) {
+            (void)params.store->RemoveFile(params.output_filename, ignored);
+            file_created = false;
+        }
+    }
+
+    bool EnsureWriterOpen(std::string& err)
+    {
+        if (writer) return true;
+        writer = params.store->OpenSeqWrite(params.output_filename, err);
+        if (!writer) return false;
+        file_created = true;
+        std::array<std::byte, BUCKET_BYTES> zero_header{};
+        if (!writer->Write(zero_header, err)) {
+            CleanupOnFailure();
+            return false;
+        }
+        return true;
+    }
+
+    bool FlushCurrentPage(std::string& err)
+    {
+        if (!EnsureWriterOpen(err)) return false;
+        FinalizePage(cur_page, params.target_shard, num_pages, params.generation,
+                     cur_count, cur_used, params.obfuscation_key);
+        if (!writer->Write(cur_page, err)) {
+            CleanupOnFailure();
+            return false;
+        }
+        ++num_pages;
+        cur_count = 0;
+        cur_used = 0;
+        return true;
+    }
+
+    bool FeedShard(FlatBatch& batch, uint32_t max_shard_inclusive, std::string& err)
+    {
+        if (max_shard_inclusive >= NUM_SHARDS || static_cast<int32_t>(max_shard_inclusive) <= last_fed_shard) {
+            err = strprintf("out-of-order shard feed %u (last=%d)", max_shard_inclusive, last_fed_shard);
+            CleanupOnFailure();
+            batch.ClearAndRelease();
+            return false;
+        }
+        last_fed_shard = static_cast<int32_t>(max_shard_inclusive);
+
+        // Sort incoming entries in place by (hash asc, txid asc, vout asc, seq desc) so last duplicate wins.
+        const std::byte* base_ptr = batch.data.data();
+        if (batch.entries.size() > 1) {
+            std::sort(batch.entries.begin(), batch.entries.end(),
+                      [base_ptr](const FlatBatch::Entry& a, const FlatBatch::Entry& b) noexcept {
+                if (a.hash != b.hash) return a.hash < b.hash;
+                const int cmp = std::memcmp(base_ptr + a.offset, base_ptr + b.offset, 32);
+                if (cmp != 0) return cmp < 0;
+                if (a.vout != b.vout) return a.vout < b.vout;
+                return a.seq > b.seq;
+            });
+        }
+
+        size_t incoming_pos{0};
+        const size_t incoming_count = batch.entries.size();
+
+        while (true) {
+            bool have_min{false};
+            uint64_t min_hash{0};
+            const std::byte* min_txid{nullptr};
+            uint32_t min_vout{0};
+            int winner_src{-1}; // 0 = incoming batch, >0 = inputs[winner_src - 1]
+
+            if (incoming_pos < incoming_count) {
+                const FlatBatch::Entry& e = batch.entries[incoming_pos];
+                have_min = true;
+                min_hash = e.hash;
+                min_txid = base_ptr + e.offset;
+                min_vout = e.vout;
+                winner_src = 0;
+            }
+            for (size_t k = 0; k < inputs.size(); ++k) {
+                if (inputs[k].exhausted) continue;
+                const PageEntryMeta& e = inputs[k].Current();
+                if (OutPointHasher::ShardForHash(e.hash) > max_shard_inclusive) continue;
+                if (!have_min || CompareKey(e.hash, e.outpoint.hash.data(), e.outpoint.n,
+                                            min_hash, min_txid, min_vout) < 0) {
+                    have_min = true;
+                    min_hash = e.hash;
+                    min_txid = e.outpoint.hash.data();
+                    min_vout = e.outpoint.n;
+                    winner_src = static_cast<int>(k) + 1;
+                }
+            }
+            if (!have_min) break;
+
+            std::array<std::byte, 32> key_txid{};
+            std::memcpy(key_txid.data(), min_txid, 32);
+            const uint64_t key_hash = min_hash;
+            const uint32_t key_vout = min_vout;
+
+            uint8_t winner_flags{0};
+            const std::byte* record_ptr{nullptr};
+            size_t record_len{0};
+            const HashTableFile* src_blob_file{nullptr};
+            uint64_t src_blob_offset{0};
+            uint32_t src_blob_len{0};
+            const std::byte* new_blob_ptr{nullptr};
+            uint32_t new_blob_len{0};
+
+            if (winner_src == 0) {
+                const FlatBatch::Entry& e = batch.entries[incoming_pos];
+                winner_flags = e.flags;
+                record_ptr = base_ptr + e.offset;
+                record_len = e.page_bytes;
+                if (winner_flags & ENTRY_BLOB_SCRIPT) {
+                    new_blob_ptr = base_ptr + e.offset + e.page_bytes;
+                    new_blob_len = e.blob_len;
+                }
+            } else {
+                const auto& cur = inputs[static_cast<size_t>(winner_src - 1)];
+                const PageEntryMeta& e = cur.Current();
+                winner_flags = e.flags;
+                if (params.keep_tombstones || !(winner_flags & ENTRY_TOMBSTONE)) {
+                    winner_buf.assign(cur.page_payload.data() + e.record_off,
+                                      cur.page_payload.data() + e.record_off + e.record_len);
+                    record_ptr = winner_buf.data();
+                    record_len = winner_buf.size();
+                    if (winner_flags & ENTRY_BLOB_SCRIPT) {
+                        src_blob_file = cur.file.get();
+                        src_blob_offset = e.source_blob_offset;
+                        src_blob_len = e.source_blob_len;
+                    }
+                }
+            }
+
+            // Advance every stream matching (key_hash, key_txid, key_vout) to deduplicate older versions.
+            while (incoming_pos < incoming_count) {
+                const FlatBatch::Entry& e = batch.entries[incoming_pos];
+                if (CompareKey(e.hash, base_ptr + e.offset, e.vout,
+                               key_hash, key_txid.data(), key_vout) != 0) {
+                    break;
+                }
+                ++incoming_pos;
+            }
+            for (auto& cur : inputs) {
+                if (cur.exhausted) continue;
+                const PageEntryMeta& e = cur.Current();
+                if (CompareKey(e.hash, e.outpoint.hash.data(), e.outpoint.n,
+                               key_hash, key_txid.data(), key_vout) == 0) {
+                    if (!cur.Advance(params.hasher, read_buf, err)) {
+                        CleanupOnFailure();
+                        batch.ClearAndRelease();
+                        return false;
+                    }
+                }
+            }
+
+            if (!params.keep_tombstones && (winner_flags & ENTRY_TOMBSTONE)) {
+                continue;
+            }
+
+            if (winner_flags & ENTRY_BLOB_SCRIPT) {
+                if (winner_src == 0) {
+                    winner_buf.assign(record_ptr, record_ptr + record_len);
+                }
+                std::vector<std::byte> raw_script;
+                if (src_blob_file) {
+                    if (!src_blob_file->ReadBlobScript(src_blob_offset, src_blob_len, raw_script, err)) {
+                        CleanupOnFailure();
+                        batch.ClearAndRelease();
+                        return false;
+                    }
+                } else {
+                    raw_script.assign(new_blob_ptr, new_blob_ptr + new_blob_len);
+                }
+                const uint64_t new_blob_off = blob_buffer.size();
+                const uint32_t out_blob_len = static_cast<uint32_t>(raw_script.size());
+                XorObfuscate(raw_script, params.obfuscation_key, new_blob_off);
+                const uint32_t blob_crc = Crc32cExtend(
+                    BlobCrcSeed(params.target_shard, new_blob_off, params.generation), raw_script);
+                blob_buffer.insert(blob_buffer.end(), raw_script.begin(), raw_script.end());
+                std::array<std::byte, 4> crc_bytes{};
+                WriteLE32(crc_bytes.data(), blob_crc);
+                blob_buffer.insert(blob_buffer.end(), crc_bytes.begin(), crc_bytes.end());
+
+                std::array<std::byte, 12> ref_bytes{};
+                WriteLE64(ref_bytes.data(), new_blob_off);
+                WriteLE32(ref_bytes.data() + 8, out_blob_len);
+                winner_buf.insert(winner_buf.end(), ref_bytes.begin(), ref_bytes.end());
+                record_ptr = winner_buf.data();
+                record_len = winner_buf.size();
+            }
+
+            if (record_len > PAGE_PAYLOAD_BYTES) {
+                err = strprintf("serialized entry size %u exceeds page payload %u",
+                                record_len, PAGE_PAYLOAD_BYTES);
+                CleanupOnFailure();
+                batch.ClearAndRelease();
+                return false;
+            }
+
+            if (cur_count > 0 && (cur_used + record_len > PAGE_PAYLOAD_BYTES ||
+                                  cur_count == std::numeric_limits<uint16_t>::max())) {
+                if (!FlushCurrentPage(err)) {
+                    batch.ClearAndRelease();
+                    return false;
+                }
+            }
+
+            if (cur_count == 0) {
+                out_index.Append(key_hash);
+            }
+
+            std::memcpy(cur_page.data() + PAGE_HEADER_BYTES + cur_used, record_ptr, record_len);
+            cur_used = static_cast<uint16_t>(cur_used + record_len);
+            ++cur_count;
+
+            ++total_entries;
+            total_payload_bytes += record_len;
+            if (winner_flags & ENTRY_LIVE) {
+                ++live_entries;
+                live_payload_bytes += record_len;
+            }
+            if (params.build_bloom) {
+                bloom.Add(key_hash);
+            }
+        }
+
+        batch.ClearAndRelease();
+        return true;
+    }
+
+    std::shared_ptr<const HashTableFile> Finish(std::string& err)
+    {
+        if (last_fed_shard < static_cast<int32_t>(NUM_SHARDS - 1)) {
+            FlatBatch empty;
+            if (!FeedShard(empty, NUM_SHARDS - 1, err)) {
+                return nullptr;
+            }
+        }
+
+        if (cur_count > 0) {
+            if (!FlushCurrentPage(err)) {
+                return nullptr;
+            }
+        }
+
+        if (total_entries == 0) {
+            CleanupOnFailure();
+            finished = true;
+            return nullptr;
+        }
+
+        const uint64_t blob_offset = BUCKET_BYTES + uint64_t{num_pages} * BUCKET_BYTES;
+        if (!blob_buffer.empty()) {
+            if (!writer->Write(blob_buffer, err)) {
+                CleanupOnFailure();
+                return nullptr;
+            }
+        }
+
+        const uint64_t index_offset = blob_offset + blob_buffer.size();
+        const auto idx_bytes = out_index.Bytes();
+        const uint32_t index_crc = Crc32c(idx_bytes);
+        if (!idx_bytes.empty()) {
+            if (!writer->Write(idx_bytes, err)) {
+                CleanupOnFailure();
+                return nullptr;
+            }
+        }
+
+        const uint64_t bloom_offset = index_offset + idx_bytes.size();
+        uint64_t bloom_bytes{0};
+        uint32_t bloom_k{0};
+        uint32_t bloom_crc{0};
+        if (params.build_bloom && bloom.Active()) {
+            const auto sp = bloom.Bytes();
+            bloom_bytes = sp.size();
+            bloom_k = bloom.NumHashes();
+            bloom_crc = Crc32c(sp);
+            if (!writer->Write(sp, err)) {
+                CleanupOnFailure();
+                return nullptr;
+            }
+        }
+
+        TableHeader hdr{};
+        hdr.shard_id = params.target_shard;
+        hdr.generation = params.generation;
+        hdr.num_pages = num_pages;
+        hdr.index_crc32c = index_crc;
+        hdr.entry_count = total_entries;
+        hdr.live_count = live_entries;
+        hdr.live_payload_bytes = live_payload_bytes;
+        hdr.total_payload_bytes = total_payload_bytes;
+        hdr.blob_offset = blob_offset;
+        hdr.blob_bytes = blob_buffer.size();
+        hdr.index_offset = index_offset;
+        hdr.index_bytes = idx_bytes.size();
+        hdr.bloom_offset = bloom_offset;
+        hdr.bloom_bytes = bloom_bytes;
+        hdr.bloom_k = bloom_k;
+        hdr.bloom_crc32c = bloom_crc;
+
+        std::array<std::byte, BUCKET_BYTES> hdr_raw{};
+        hdr.Encode(hdr_raw);
+        if (!writer->WriteHeaderAtStart(hdr_raw, err) ||
+            !writer->FlushAndSync(err) ||
+            !writer->Close(err)) {
+            CleanupOnFailure();
+            return nullptr;
+        }
+        writer.reset();
+        finished = true;
+
+        auto opened = HashTableFile::Open(params.store, params.output_filename, params.obfuscation_key, err);
+        if (!opened) {
+            std::string ignored;
+            (void)params.store->RemoveFile(params.output_filename, ignored);
+            return nullptr;
+        }
+        return opened;
+    }
+};
+
+TableMerger::TableMerger(std::unique_ptr<Impl> impl) noexcept : m_impl{std::move(impl)} {}
+TableMerger::~TableMerger() = default;
+
+std::unique_ptr<TableMerger> TableMerger::Create(const MergeParams& params, std::string& err)
+{
+    err.clear();
+    auto impl = std::make_unique<Impl>();
+    impl->params = params;
+    impl->winner_buf.reserve(600);
+    impl->inputs.reserve(params.inputs.size());
+
+    uint64_t max_bloom_keys = params.expected_incoming_entries;
     for (const auto& inp : params.inputs) {
         if (!inp || inp->Header().num_pages == 0) continue;
 
@@ -925,304 +1352,52 @@ std::shared_ptr<const HashTableFile> MergeShard(const MergeParams& params, std::
         if (!reader) return nullptr;
         if (!reader->Seek(BUCKET_BYTES + uint64_t{p_start} * BUCKET_BYTES, err)) return nullptr;
 
-        InputCursor cur;
+        Impl::InputCursor cur;
         cur.file = inp;
         cur.reader = std::move(reader);
         cur.next_page = p_start;
         cur.end_page = p_end;
         cur.filter_shard = filter_shard;
-        cur.pos = static_cast<size_t>(-1); // First Advance() loads p_start and checks pos 0.
-        if (!cur.Advance(params.hasher, read_buf, err)) return nullptr;
+        cur.pos = static_cast<size_t>(-1);
+        if (!cur.Advance(params.hasher, impl->read_buf, err)) return nullptr;
         if (!cur.exhausted) {
             max_bloom_keys += inp->Header().entry_count;
-            inputs.push_back(std::move(cur));
+            impl->inputs.push_back(std::move(cur));
         }
     }
 
-    // Sort incoming op indices by (hash asc, outpoint asc, idx desc) so last duplicate wins.
-    std::vector<uint32_t> incoming_order(params.incoming_ops.size());
-    for (uint32_t i = 0; i < static_cast<uint32_t>(incoming_order.size()); ++i) {
-        incoming_order[i] = i;
-    }
-    std::sort(incoming_order.begin(), incoming_order.end(), [&](uint32_t a, uint32_t b) noexcept {
-        const PendingOp& oa = params.incoming_ops[a];
-        const PendingOp& ob = params.incoming_ops[b];
-        if (oa.hash != ob.hash) return oa.hash < ob.hash;
-        if (oa.outpoint != ob.outpoint) return oa.outpoint < ob.outpoint;
-        return a > b; // Larger original index = newer = comes first.
-    });
-
-    if (inputs.empty() && incoming_order.empty()) {
-        return nullptr;
-    }
-
-    BloomFilter bloom;
     if (params.build_bloom && max_bloom_keys > 0) {
-        bloom.Init(max_bloom_keys);
+        impl->bloom.Init(max_bloom_keys);
     }
 
-    auto writer = params.store->OpenSeqWrite(params.output_filename, err);
-    if (!writer) return nullptr;
+    return std::unique_ptr<TableMerger>(new TableMerger(std::move(impl)));
+}
 
-    auto cleanup_on_failure = [&]() {
-        std::string ignored;
-        if (writer) (void)writer->Close(ignored);
-        writer.reset();
-        (void)params.store->RemoveFile(params.output_filename, ignored);
-    };
+bool TableMerger::FeedShard(FlatBatch& batch, uint32_t max_shard_inclusive, std::string& err)
+{
+    return m_impl->FeedShard(batch, max_shard_inclusive, err);
+}
 
-    // Write 4 KiB header placeholder at offset 0; overwritten with finalized header before sync.
-    std::array<std::byte, BUCKET_BYTES> zero_header{};
-    if (!writer->Write(zero_header, err)) {
-        cleanup_on_failure();
+std::shared_ptr<const HashTableFile> TableMerger::Finish(std::string& err)
+{
+    return m_impl->Finish(err);
+}
+
+std::shared_ptr<const HashTableFile> MergeShard(const MergeParams& params, FlatBatch& incoming, std::string& err)
+{
+    MergeParams mp = params;
+    if (mp.expected_incoming_entries < incoming.Size()) {
+        mp.expected_incoming_entries = incoming.Size();
+    }
+    auto merger = TableMerger::Create(mp, err);
+    if (!merger) {
+        incoming.ClearAndRelease();
         return nullptr;
     }
-
-    PageIndex out_index;
-    std::vector<std::byte> blob_buffer;
-    std::vector<std::byte> serialized_entry;
-    serialized_entry.reserve(600);
-
-    std::array<std::byte, BUCKET_BYTES> cur_page{};
-    uint32_t num_pages{0};
-    uint16_t cur_count{0};
-    uint16_t cur_used{0};
-
-    uint64_t total_entries{0};
-    uint64_t live_entries{0};
-    uint64_t live_payload_bytes{0};
-    uint64_t total_payload_bytes{0};
-    size_t incoming_pos{0};
-
-    auto flush_current_page = [&]() -> bool {
-        FinalizePage(cur_page, params.target_shard, num_pages, params.generation,
-                     cur_count, cur_used, params.obfuscation_key);
-        if (!writer->Write(cur_page, err)) return false;
-        ++num_pages;
-        cur_count = 0;
-        cur_used = 0;
-        return true;
-    };
-
-    while (true) {
-        // Find minimum (hash, outpoint) across incoming_ops (rank 0) and inputs[0..M-1] (ranks 1..M).
-        bool have_min{false};
-        uint64_t min_hash{0};
-        COutPoint min_outpoint;
-        int winner_src{-1}; // 0 = incoming, >0 = inputs[winner_src - 1]
-
-        if (incoming_pos < incoming_order.size()) {
-            const PendingOp& op = params.incoming_ops[incoming_order[incoming_pos]];
-            have_min = true;
-            min_hash = op.hash;
-            min_outpoint = op.outpoint;
-            winner_src = 0;
-        }
-        for (size_t k = 0; k < inputs.size(); ++k) {
-            if (inputs[k].exhausted) continue;
-            const RawEntry& e = inputs[k].Current();
-            if (!have_min || KeyLess(e.hash, e.outpoint, min_hash, min_outpoint)) {
-                have_min = true;
-                min_hash = e.hash;
-                min_outpoint = e.outpoint;
-                winner_src = static_cast<int>(k) + 1;
-            }
-        }
-        if (!have_min) break;
-
-        // Materialize the winning entry before advancing streams (which may reload a page).
-        RawEntry winner;
-        if (winner_src == 0) {
-            const PendingOp& op = params.incoming_ops[incoming_order[incoming_pos]];
-            winner.hash = op.hash;
-            winner.outpoint = op.outpoint;
-            if (op.is_erase) {
-                winner.flags = ENTRY_TOMBSTONE;
-            } else {
-                winner.flags = static_cast<uint8_t>(ENTRY_LIVE | (op.coin.fCoinBase ? ENTRY_COINBASE : 0));
-                if (op.coin.out.scriptPubKey.size() > INLINE_SCRIPT_MAX) {
-                    winner.flags |= ENTRY_BLOB_SCRIPT;
-                    EncodeBlobCoinPrefix(op.coin, winner.value_prefix);
-                    const auto sp = std::as_bytes(std::span{op.coin.out.scriptPubKey});
-                    winner.new_blob_script.assign(sp.begin(), sp.end());
-                } else {
-                    EncodeInlineCoinPayload(op.coin, winner.value_prefix);
-                }
-            }
-        } else {
-            winner = inputs[static_cast<size_t>(winner_src - 1)].Current();
-        }
-
-        // Advance every stream matching (min_hash, min_outpoint) to deduplicate older versions.
-        while (incoming_pos < incoming_order.size()) {
-            const PendingOp& op = params.incoming_ops[incoming_order[incoming_pos]];
-            if (op.hash != min_hash || op.outpoint != min_outpoint) break;
-            ++incoming_pos;
-        }
-        for (auto& cur : inputs) {
-            if (cur.exhausted) continue;
-            if (cur.Current().hash == min_hash && cur.Current().outpoint == min_outpoint) {
-                if (!cur.Advance(params.hasher, read_buf, err)) {
-                    cleanup_on_failure();
-                    return nullptr;
-                }
-            }
-        }
-
-        if (!params.keep_tombstones && (winner.flags & ENTRY_TOMBSTONE)) {
-            continue;
-        }
-
-        // Serialize winning entry.
-        serialized_entry.clear();
-        serialized_entry.insert(serialized_entry.end(), winner.outpoint.hash.begin(), winner.outpoint.hash.end());
-        AppendVarInt32(serialized_entry, winner.outpoint.n);
-        serialized_entry.push_back(std::byte{winner.flags});
-
-        if (winner.flags & ENTRY_LIVE) {
-            serialized_entry.insert(serialized_entry.end(), winner.value_prefix.begin(), winner.value_prefix.end());
-            if (winner.flags & ENTRY_BLOB_SCRIPT) {
-                std::vector<std::byte> raw_script;
-                if (winner.source_blob_file) {
-                    if (!winner.source_blob_file->ReadBlobScript(
-                            winner.source_blob_offset, winner.source_blob_len, raw_script, err)) {
-                        cleanup_on_failure();
-                        return nullptr;
-                    }
-                } else {
-                    raw_script = std::move(winner.new_blob_script);
-                }
-                const uint64_t new_blob_off = blob_buffer.size();
-                const uint32_t new_blob_len = static_cast<uint32_t>(raw_script.size());
-                XorObfuscate(raw_script, params.obfuscation_key, new_blob_off);
-                const uint32_t blob_crc = Crc32cExtend(
-                    BlobCrcSeed(params.target_shard, new_blob_off, params.generation), raw_script);
-                blob_buffer.insert(blob_buffer.end(), raw_script.begin(), raw_script.end());
-                std::array<std::byte, 4> crc_bytes{};
-                WriteLE32(crc_bytes.data(), blob_crc);
-                blob_buffer.insert(blob_buffer.end(), crc_bytes.begin(), crc_bytes.end());
-
-                std::array<std::byte, 12> ref_bytes{};
-                WriteLE64(ref_bytes.data(), new_blob_off);
-                WriteLE32(ref_bytes.data() + 8, new_blob_len);
-                serialized_entry.insert(serialized_entry.end(), ref_bytes.begin(), ref_bytes.end());
-            }
-        }
-
-        if (serialized_entry.size() > PAGE_PAYLOAD_BYTES) {
-            err = strprintf("serialized entry size %u exceeds page payload %u",
-                            serialized_entry.size(), PAGE_PAYLOAD_BYTES);
-            cleanup_on_failure();
-            return nullptr;
-        }
-
-        if (cur_count > 0 && (cur_used + serialized_entry.size() > PAGE_PAYLOAD_BYTES ||
-                              cur_count == std::numeric_limits<uint16_t>::max())) {
-            if (!flush_current_page()) {
-                cleanup_on_failure();
-                return nullptr;
-            }
-        }
-
-        if (cur_count == 0) {
-            out_index.Append(winner.hash);
-        }
-
-        std::memcpy(cur_page.data() + PAGE_HEADER_BYTES + cur_used, serialized_entry.data(), serialized_entry.size());
-        cur_used = static_cast<uint16_t>(cur_used + serialized_entry.size());
-        ++cur_count;
-
-        ++total_entries;
-        total_payload_bytes += serialized_entry.size();
-        if (winner.flags & ENTRY_LIVE) {
-            ++live_entries;
-            live_payload_bytes += serialized_entry.size();
-        }
-        if (params.build_bloom) {
-            bloom.Add(winner.hash);
-        }
-    }
-
-    if (cur_count > 0) {
-        if (!flush_current_page()) {
-            cleanup_on_failure();
-            return nullptr;
-        }
-    }
-
-    if (total_entries == 0) {
-        cleanup_on_failure();
+    if (!merger->FeedShard(incoming, NUM_SHARDS - 1, err)) {
         return nullptr;
     }
-
-    const uint64_t blob_offset = BUCKET_BYTES + uint64_t{num_pages} * BUCKET_BYTES;
-    if (!blob_buffer.empty()) {
-        if (!writer->Write(blob_buffer, err)) {
-            cleanup_on_failure();
-            return nullptr;
-        }
-    }
-
-    const uint64_t index_offset = blob_offset + blob_buffer.size();
-    const auto idx_bytes = out_index.Bytes();
-    const uint32_t index_crc = Crc32c(idx_bytes);
-    if (!idx_bytes.empty()) {
-        if (!writer->Write(idx_bytes, err)) {
-            cleanup_on_failure();
-            return nullptr;
-        }
-    }
-
-    const uint64_t bloom_offset = index_offset + idx_bytes.size();
-    uint64_t bloom_bytes{0};
-    uint32_t bloom_k{0};
-    uint32_t bloom_crc{0};
-    if (params.build_bloom && bloom.Active()) {
-        const auto sp = bloom.Bytes();
-        bloom_bytes = sp.size();
-        bloom_k = bloom.NumHashes();
-        bloom_crc = Crc32c(sp);
-        if (!writer->Write(sp, err)) {
-            cleanup_on_failure();
-            return nullptr;
-        }
-    }
-
-    TableHeader hdr{};
-    hdr.shard_id = params.target_shard;
-    hdr.generation = params.generation;
-    hdr.num_pages = num_pages;
-    hdr.index_crc32c = index_crc;
-    hdr.entry_count = total_entries;
-    hdr.live_count = live_entries;
-    hdr.live_payload_bytes = live_payload_bytes;
-    hdr.total_payload_bytes = total_payload_bytes;
-    hdr.blob_offset = blob_offset;
-    hdr.blob_bytes = blob_buffer.size();
-    hdr.index_offset = index_offset;
-    hdr.index_bytes = idx_bytes.size();
-    hdr.bloom_offset = bloom_offset;
-    hdr.bloom_bytes = bloom_bytes;
-    hdr.bloom_k = bloom_k;
-    hdr.bloom_crc32c = bloom_crc;
-
-    std::array<std::byte, BUCKET_BYTES> hdr_raw{};
-    hdr.Encode(hdr_raw);
-    if (!writer->WriteHeaderAtStart(hdr_raw, err) ||
-        !writer->FlushAndSync(err) ||
-        !writer->Close(err)) {
-        cleanup_on_failure();
-        return nullptr;
-    }
-    writer.reset();
-
-    auto opened = HashTableFile::Open(params.store, params.output_filename, params.obfuscation_key, err);
-    if (!opened) {
-        std::string ignored;
-        (void)params.store->RemoveFile(params.output_filename, ignored);
-        return nullptr;
-    }
-    return opened;
+    return merger->Finish(err);
 }
 
 } // namespace coinsdb

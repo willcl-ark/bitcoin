@@ -83,7 +83,8 @@ public:
         size_t,
         size_t,
         const uint256& block_hash,
-        const std::function<void(CoinsWriteSink&)>& emit_entries) override
+        const std::function<void(CoinsWriteSink&)>& emit_entries,
+        bool = false) override
     {
         ++write_calls;
         last_emitted.clear();
@@ -1097,10 +1098,10 @@ BOOST_AUTO_TEST_CASE(sharded_concurrent_readers_during_commits_and_flushes)
             std::unique_lock lock{mtx};
             inner.BatchWrite(cursor, block_hash);
         }
-        void BatchWriteEntries(size_t d, size_t t, const uint256& bh, const std::function<void(CoinsWriteSink&)>& emit) override
+        void BatchWriteEntries(size_t d, size_t t, const uint256& bh, const std::function<void(CoinsWriteSink&)>& emit, bool grouped = false) override
         {
             std::unique_lock lock{mtx};
-            inner.BatchWriteEntries(d, t, bh, emit);
+            inner.BatchWriteEntries(d, t, bh, emit, grouped);
         }
     } base;
 

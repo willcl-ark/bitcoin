@@ -189,12 +189,12 @@ BOOST_AUTO_TEST_CASE(sorted_page_packing_and_kway_merge)
     for (size_t i = 0; i < 16; ++i) obf_key[i] = std::byte{static_cast<unsigned char>(i + 1)};
 
     // Pack 350 entries (~25 KiB) across multiple tightly packed 4 KiB sorted pages.
-    std::vector<coinsdb::PendingOp> ops;
+    coinsdb::FlatBatch ops;
     std::map<COutPoint, Coin> oracle;
     for (int i = 0; i < 350; ++i) {
         const COutPoint op = MakeOutPoint(m_rng, static_cast<uint32_t>(i % 7));
         Coin coin = MakeTestCoin(m_rng, 25, 100 + i, (i % 13) == 0);
-        ops.push_back(coinsdb::PendingOp{hasher.Hash(op), op, coin, false});
+        ops.AddWrite(hasher.Hash(op), op, coin);
         oracle[op] = coin;
     }
 
@@ -205,12 +205,11 @@ BOOST_AUTO_TEST_CASE(sorted_page_packing_and_kway_merge)
     mp.generation = 1;
     mp.hasher = hasher;
     mp.obfuscation_key = obf_key;
-    mp.incoming_ops = ops;
     mp.keep_tombstones = true;
     mp.build_bloom = true;
 
     std::string err;
-    auto tbl = coinsdb::MergeShard(mp, err);
+    auto tbl = coinsdb::MergeShard(mp, ops, err);
     BOOST_REQUIRE_MESSAGE(tbl != nullptr, err);
     BOOST_CHECK_GT(tbl->Header().num_pages, 3U);
     BOOST_CHECK_EQUAL(tbl->Index().NumPages(), tbl->Header().num_pages);
@@ -226,15 +225,15 @@ BOOST_AUTO_TEST_CASE(sorted_page_packing_and_kway_merge)
     BOOST_CHECK(tbl->Lookup(missing, hasher.Hash(missing)).status == coinsdb::LookupStatus::NOT_FOUND);
 
     // K-way merge updating 70 entries and deleting 90 entries (dropping tombstones).
-    std::vector<coinsdb::PendingOp> ops2;
+    coinsdb::FlatBatch ops2;
     size_t idx{0};
     for (auto it = oracle.begin(); it != oracle.end(); ++idx) {
         if (idx < 90) {
-            ops2.push_back(coinsdb::PendingOp{hasher.Hash(it->first), it->first, Coin{}, true});
+            ops2.AddErase(hasher.Hash(it->first), it->first);
             it = oracle.erase(it);
         } else if (idx < 160) {
             Coin updated = MakeTestCoin(m_rng, 34, 500 + static_cast<int>(idx), false);
-            ops2.push_back(coinsdb::PendingOp{hasher.Hash(it->first), it->first, updated, false});
+            ops2.AddWrite(hasher.Hash(it->first), it->first, updated);
             it->second = updated;
             ++it;
         } else {
@@ -250,11 +249,10 @@ BOOST_AUTO_TEST_CASE(sorted_page_packing_and_kway_merge)
     mp2.hasher = hasher;
     mp2.obfuscation_key = obf_key;
     mp2.inputs = {tbl};
-    mp2.incoming_ops = ops2;
     mp2.keep_tombstones = false;
     mp2.build_bloom = false;
 
-    auto tbl2 = coinsdb::MergeShard(mp2, err);
+    auto tbl2 = coinsdb::MergeShard(mp2, ops2, err);
     BOOST_REQUIRE_MESSAGE(tbl2 != nullptr, err);
     BOOST_CHECK_EQUAL(tbl2->Header().entry_count, oracle.size());
     BOOST_CHECK_EQUAL(tbl2->Header().live_count, oracle.size());
@@ -332,13 +330,15 @@ BOOST_AUTO_TEST_CASE(crc32c_corruption_detection)
     std::array<std::byte, 16> obf_key{};
     obf_key[0] = std::byte{0xAA};
 
-    std::vector<coinsdb::PendingOp> ops;
+    coinsdb::FlatBatch batch;
+    std::vector<COutPoint> inserted_ops;
     COutPoint blob_op;
     for (int i = 0; i < 100; ++i) {
         const COutPoint op = MakeOutPoint(m_rng, static_cast<uint32_t>(i));
         const size_t script_sz = (i == 95) ? 1024 : 25;
         if (i == 95) blob_op = op;
-        ops.push_back(coinsdb::PendingOp{hasher.Hash(op), op, MakeTestCoin(m_rng, script_sz, 200 + i, false), false});
+        batch.AddWrite(hasher.Hash(op), op, MakeTestCoin(m_rng, script_sz, 200 + i, false));
+        inserted_ops.push_back(op);
     }
 
     const std::string fname = "l0_g0000000000000001.ht";
@@ -349,11 +349,10 @@ BOOST_AUTO_TEST_CASE(crc32c_corruption_detection)
     mp.generation = 1;
     mp.hasher = hasher;
     mp.obfuscation_key = obf_key;
-    mp.incoming_ops = ops;
     mp.keep_tombstones = true;
     mp.build_bloom = true;
 
-    auto tbl = coinsdb::MergeShard(mp, err);
+    auto tbl = coinsdb::MergeShard(mp, batch, err);
     BOOST_REQUIRE_MESSAGE(tbl != nullptr, err);
     const coinsdb::TableHeader hdr = tbl->Header();
     BOOST_REQUIRE_GT(hdr.num_pages, 1U);
@@ -385,8 +384,8 @@ BOOST_AUTO_TEST_CASE(crc32c_corruption_detection)
         auto opened = coinsdb::HashTableFile::Open(store, fname, obf_key, err);
         BOOST_REQUIRE(opened != nullptr);
         bool saw_corruption = false;
-        for (const auto& op : ops) {
-            if (opened->Lookup(op.outpoint, op.hash).status == coinsdb::LookupStatus::IO_OR_CORRUPTION) {
+        for (const auto& op : inserted_ops) {
+            if (opened->Lookup(op, hasher.Hash(op)).status == coinsdb::LookupStatus::IO_OR_CORRUPTION) {
                 saw_corruption = true;
                 break;
             }
@@ -500,36 +499,132 @@ BOOST_AUTO_TEST_CASE(l0_append_consolidation_l1_merge_and_resize)
     }
 }
 
-BOOST_AUTO_TEST_CASE(spooled_large_flush_path)
+BOOST_AUTO_TEST_CASE(streaming_grouped_flush_path)
 {
-    const fs::path db_path = m_args.GetDataDirBase() / "hashed_spool_test";
+    const fs::path db_path = m_args.GetDataDirBase() / "hashed_streaming_grouped_test";
     coinsdb::HashedCoinsViewOptions opts;
-    opts.min_l1_merge_bytes = 16 * 1024;
-    opts.spool_threshold_bytes = 8 * 1024; // Force per-shard spool path on modest test data.
+    opts.min_l1_merge_bytes = 32 * 1024;
+    opts.max_l0_runs = 3;
 
     std::map<COutPoint, Coin> oracle;
-    const uint256 tip = m_rng.rand256();
+    uint256 tip;
+
+    auto emit_grouped = [&](coinsdb::HashedCoinsViewDB& db,
+                            std::vector<std::pair<COutPoint, std::optional<Coin>>> ops,
+                            const uint256& block_hash) {
+        std::stable_sort(ops.begin(), ops.end(), [](const auto& a, const auto& b) noexcept {
+            return coinsdb::OutPointHasher::ShardForOutPoint(a.first) <
+                   coinsdb::OutPointHasher::ShardForOutPoint(b.first);
+        });
+        db.BatchWriteEntries(ops.size(), oracle.size(), block_hash, [&](CoinsWriteSink& sink) {
+            for (const auto& [op, maybe_coin] : ops) {
+                if (maybe_coin) {
+                    sink.Write(op, *maybe_coin);
+                } else {
+                    sink.Erase(op);
+                }
+            }
+        }, /*txid_prefix_grouped=*/true);
+    };
 
     {
         coinsdb::HashedCoinsViewDB db{
             DBParams{.path = db_path, .cache_bytes = 1_MiB, .memory_only = false, .wipe_data = true, .obfuscate = true},
             opts};
 
-        for (int i = 0; i < 400; ++i) {
-            const COutPoint op = MakeOutPoint(m_rng, static_cast<uint32_t>(i % 3));
-            const size_t script_sz = (i % 97 == 0) ? 700 : 25;
-            oracle[op] = MakeTestCoin(m_rng, script_sz, 50 + i, (i % 20) == 0);
+        // 1. Three small grouped flushes -> streaming L0 append (1, 2, 3 runs).
+        for (int r = 1; r <= 3; ++r) {
+            tip = m_rng.rand256();
+            std::vector<std::pair<COutPoint, std::optional<Coin>>> ops;
+            for (int i = 0; i < 40; ++i) {
+                const COutPoint op = MakeOutPoint(m_rng, static_cast<uint32_t>(i % 4));
+                const size_t script_sz = (i == 17) ? 700 : 25;
+                Coin c = MakeTestCoin(m_rng, script_sz, r * 100 + i, (i % 11) == 0);
+                oracle[op] = c;
+                ops.emplace_back(op, c);
+            }
+            emit_grouped(db, std::move(ops), tip);
+            BOOST_CHECK_EQUAL(*Assert(db.GetDBProperty("hashed.l0-runs")), strprintf("%d", r));
         }
-        db.BatchWriteEntries(oracle.size(), oracle.size(), tip, [&](CoinsWriteSink& sink) {
-            for (const auto& [op, coin] : oracle) sink.Write(op, coin);
-        });
         VerifyMatchesOracle(db, oracle, tip);
+
+        // 2. Fourth small grouped flush -> streaming L0 consolidation back to 1 run.
+        {
+            tip = m_rng.rand256();
+            std::vector<std::pair<COutPoint, std::optional<Coin>>> ops;
+            auto it = oracle.begin();
+            for (int i = 0; i < 20 && it != oracle.end(); ++i) {
+                ops.emplace_back(it->first, std::nullopt);
+                it = oracle.erase(it);
+            }
+            for (int i = 0; i < 15; ++i) {
+                const COutPoint op = MakeOutPoint(m_rng, static_cast<uint32_t>(i));
+                Coin c = MakeTestCoin(m_rng, 34, 500 + i, false);
+                oracle[op] = c;
+                ops.emplace_back(op, c);
+            }
+            emit_grouped(db, std::move(ops), tip);
+            BOOST_CHECK_EQUAL(*Assert(db.GetDBProperty("hashed.l0-runs")), "1");
+            VerifyMatchesOracle(db, oracle, tip);
+        }
+
+        // 3. Large grouped flush crossing min_l1_merge_bytes -> pipelined parallel streaming L1 merge.
+        {
+            tip = m_rng.rand256();
+            std::vector<std::pair<COutPoint, std::optional<Coin>>> ops;
+            for (int i = 0; i < 700; ++i) {
+                const COutPoint op = MakeOutPoint(m_rng, static_cast<uint32_t>(i % 5));
+                const size_t script_sz = (i % 137 == 0) ? 800 : 25;
+                Coin c = MakeTestCoin(m_rng, script_sz, 1000 + i, (i % 23) == 0);
+                oracle[op] = c;
+                ops.emplace_back(op, c);
+            }
+            emit_grouped(db, std::move(ops), tip);
+            BOOST_CHECK_EQUAL(*Assert(db.GetDBProperty("hashed.l0-runs")), "0");
+            VerifyMatchesOracle(db, oracle, tip);
+        }
+
+        // 4a. Medium grouped flush (< L1 / 4) streams to L0 instead of rewriting all 32 L1 shards.
+        {
+            tip = m_rng.rand256();
+            std::vector<std::pair<COutPoint, std::optional<Coin>>> ops;
+            size_t idx{0};
+            for (auto it = oracle.begin(); it != oracle.end() && ops.size() < 400; ++idx) {
+                if ((idx % 2) == 0) {
+                    ops.emplace_back(it->first, std::nullopt);
+                    it = oracle.erase(it);
+                } else {
+                    Coin updated = MakeTestCoin(m_rng, 34, 2000 + static_cast<int>(idx), false);
+                    it->second = updated;
+                    ops.emplace_back(it->first, updated);
+                    ++it;
+                }
+            }
+            emit_grouped(db, std::move(ops), tip);
+            BOOST_CHECK_EQUAL(*Assert(db.GetDBProperty("hashed.l0-runs")), "1");
+            VerifyMatchesOracle(db, oracle, tip);
+        }
+
+        // 4b. Large grouped flush crossing L1 / 4 triggers pipelined streaming L1 merge (L0 + L1 + incoming).
+        {
+            tip = m_rng.rand256();
+            std::vector<std::pair<COutPoint, std::optional<Coin>>> ops;
+            for (int i = 0; i < 1200; ++i) {
+                const COutPoint op = MakeOutPoint(m_rng, static_cast<uint32_t>(i % 7));
+                Coin c = MakeTestCoin(m_rng, 25, 3000 + i, false);
+                oracle[op] = c;
+                ops.emplace_back(op, c);
+            }
+            emit_grouped(db, std::move(ops), tip);
+            BOOST_CHECK_EQUAL(*Assert(db.GetDBProperty("hashed.l0-runs")), "0");
+            VerifyMatchesOracle(db, oracle, tip);
+        }
     }
 
-    // Verify no temporary spool files remain on disk.
+    // Verify no temporary files remain on disk.
     for (const auto& entry : fs::directory_iterator(db_path)) {
         const std::string name = fs::PathToString(entry.path().filename());
-        BOOST_CHECK(!name.starts_with("spool_"));
+        BOOST_CHECK(!name.ends_with(".tmp"));
     }
 
     // Reopen from disk and verify exact contents.
@@ -573,7 +668,6 @@ BOOST_AUTO_TEST_CASE(crash_recovery_superblock_and_orphans)
     const std::vector<std::string> orphans{
         "l0_g00000000deadbeef.ht",
         "l1_s00_g00000000deadbeef.ht",
-        "spool_b0000000000000005_s01.tmp",
     };
     for (const auto& name : orphans) {
         std::ofstream f((db_path / fs::PathFromString(name)).std_path(), std::ios::binary);

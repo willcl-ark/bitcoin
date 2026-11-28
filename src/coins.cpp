@@ -36,7 +36,8 @@ void CCoinsView::BatchWriteEntries(
     size_t,
     size_t,
     const uint256& block_hash,
-    const std::function<void(CoinsWriteSink&)>& emit_entries)
+    const std::function<void(CoinsWriteSink&)>& emit_entries,
+    bool)
 {
     CCoinsViewCache staging{&CoinsViewEmpty::Get()};
     struct StagingSink final : CoinsWriteSink {

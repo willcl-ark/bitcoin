@@ -51,9 +51,24 @@ public:
     OutPointHasher() noexcept = default;
     OutPointHasher(uint64_t k0, uint64_t k1) noexcept : m_k0{k0}, m_k1{k1} {}
 
+    /**
+     * Partition 32 L1 shards by `txid[0] >> 3` so ShardedCoinsView's 256 shards
+     * map 8:1 onto L1 shards and stream one complete DB shard at a time without temp spools.
+     */
+    [[nodiscard]] static inline uint32_t ShardForOutPoint(const COutPoint& op) noexcept
+    {
+        return std::to_integer<uint32_t>(op.hash.data()[0]) >> 3;
+    }
+
+    /**
+     * Top 5 bits hold `ShardForOutPoint(op)`; lower 59 bits hold per-DB salted SipHash-2-4
+     * so pages within every shard are uniformly sorted and resist collision/skew DoS.
+     */
     [[nodiscard]] uint64_t Hash(const COutPoint& op) const noexcept
     {
-        return PresaltedSipHasher{m_k0, m_k1}(op.hash.ToUint256(), op.n);
+        const uint64_t shard = ShardForOutPoint(op);
+        const uint64_t salted = PresaltedSipHasher{m_k0, m_k1}(op.hash.ToUint256(), op.n);
+        return (shard << 59) | (salted & ((uint64_t{1} << 59) - 1));
     }
 
     [[nodiscard]] static constexpr uint32_t ShardForHash(uint64_t h) noexcept
@@ -146,12 +161,51 @@ struct TableHeader {
     [[nodiscard]] static bool Decode(std::span<const std::byte, BUCKET_BYTES> in, uint64_t file_size, TableHeader& out, std::string& err);
 };
 
-/** Incoming write/erase operation fed into MergeShard(). */
-struct PendingOp {
-    uint64_t hash{0};
-    COutPoint outpoint;
-    Coin coin;
-    bool is_erase{false};
+/**
+ * Compact flat-arena batch of pre-encoded coin write/erase records fed into TableMerger / MergeShard().
+ *
+ * Encodes each entry directly into the exact on-disk page payload format once, avoiding per-entry
+ * heap CScript allocations and double TxOutCompression:
+ * - TOMBSTONE and inline LIVE entries: `data[offset .. offset + page_bytes)` is copied verbatim
+ *   into a 4 KiB page (`[32B txid][VARINT(vout)][flags][optional VARINT(height)+TxOutCompression]`).
+ * - Oversized BLOB LIVE entries (`flags & ENTRY_BLOB_SCRIPT`): `data[offset .. offset + page_bytes)`
+ *   holds `[32B txid][VARINT(vout)][flags][VARINT(height)][AmountCompression(nValue)]`, immediately
+ *   followed by `blob_len` raw uncompressed scriptPubKey bytes.
+ */
+struct FlatBatch {
+    struct Entry {
+        uint64_t hash{0};
+        uint64_t offset{0};
+        uint32_t vout{0};
+        uint32_t seq{0};
+        uint32_t blob_len{0};
+        uint16_t page_bytes{0};
+        uint8_t flags{0};
+        uint8_t reserved{0};
+    };
+    static_assert(sizeof(Entry) == 32);
+
+    std::vector<Entry> entries;
+    std::vector<std::byte> data;
+
+    void Reserve(size_t num_entries, size_t data_bytes)
+    {
+        entries.reserve(num_entries);
+        data.reserve(data_bytes);
+    }
+
+    void AddWrite(uint64_t hash, const COutPoint& outpoint, const Coin& coin);
+    void AddErase(uint64_t hash, const COutPoint& outpoint);
+
+    [[nodiscard]] bool Empty() const noexcept { return entries.empty(); }
+    [[nodiscard]] size_t Size() const noexcept { return entries.size(); }
+    [[nodiscard]] uint64_t ByteSize() const noexcept { return data.size(); }
+
+    void ClearAndRelease() noexcept
+    {
+        std::vector<Entry>{}.swap(entries);
+        std::vector<std::byte>{}.swap(data);
+    }
 };
 
 /** Decoded page record used by sequential scans (Cursor). */
@@ -241,7 +295,7 @@ public:
         std::string& err) const;
 };
 
-/** Parameters controlling a single streaming k-way MergeShard() operation. */
+/** Parameters controlling a streaming k-way TableMerger / MergeShard() operation. */
 struct MergeParams {
     std::shared_ptr<FileStore> store;
     std::string output_filename;
@@ -251,22 +305,56 @@ struct MergeParams {
     std::array<std::byte, 16> obfuscation_key{};
     //! Existing input files ordered NEWEST to OLDEST.
     std::vector<std::shared_ptr<const HashTableFile>> inputs;
-    //! Incoming operations for `target_shard` (may be unsorted; last duplicate wins).
-    std::span<const PendingOp> incoming_ops;
+    //! Estimated total incoming entries across all FeedShard() calls (used for L0 Bloom sizing).
+    uint64_t expected_incoming_entries{0};
     bool keep_tombstones{false};
     bool build_bloom{false};
 };
 
 /**
- * Streaming O(1)-RAM k-way merge of `params.inputs` (newest-to-oldest) and `params.incoming_ops`
- * into a new salted_hash64-sorted `HashTableFile`, written sequentially and synced to disk.
+ * Stateful streaming O(1)-RAM k-way merger producing one salted_hash64-sorted `HashTableFile`.
  *
- * Returns:
- * - On error: `nullptr` with non-empty `err`.
- * - On empty surviving set: `nullptr` with empty `err` (no file left on disk).
- * - On non-empty surviving set: opened `HashTableFile` ready for immediate publishing.
+ * Supports both single-shot merges (via `MergeShard()`) and shard-by-shard streaming merges
+ * (calling `FeedShard()` in ascending shard order 0..31 so only 1/32 of a flush sits in RAM).
  */
-[[nodiscard]] std::shared_ptr<const HashTableFile> MergeShard(const MergeParams& params, std::string& err);
+class TableMerger
+{
+    struct Impl;
+    std::unique_ptr<Impl> m_impl;
+    explicit TableMerger(std::unique_ptr<Impl> impl) noexcept;
+
+public:
+    ~TableMerger();
+    TableMerger(const TableMerger&) = delete;
+    TableMerger& operator=(const TableMerger&) = delete;
+
+    [[nodiscard]] static std::unique_ptr<TableMerger> Create(const MergeParams& params, std::string& err);
+
+    /**
+     * Sort `batch` in place, k-way merge it with `inputs` up through `max_shard_inclusive`,
+     * write packed 4 KiB pages sequentially, and immediately release `batch`'s memory.
+     */
+    [[nodiscard]] bool FeedShard(FlatBatch& batch, uint32_t max_shard_inclusive, std::string& err);
+
+    /**
+     * Drain any remaining input entries, write blobs/index/bloom/header, sync, and open the new file.
+     *
+     * Returns:
+     * - On error: `nullptr` with non-empty `err`.
+     * - On empty surviving set: `nullptr` with empty `err` (no file left on disk).
+     * - On non-empty surviving set: opened `HashTableFile` ready for immediate publishing.
+     */
+    [[nodiscard]] std::shared_ptr<const HashTableFile> Finish(std::string& err);
+};
+
+/**
+ * Convenience single-shot wrapper around `TableMerger` for merging `params.inputs` and `incoming`.
+ * Sorts and frees `incoming` in place.
+ */
+[[nodiscard]] std::shared_ptr<const HashTableFile> MergeShard(
+    const MergeParams& params,
+    FlatBatch& incoming,
+    std::string& err);
 
 } // namespace coinsdb
 

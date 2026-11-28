@@ -165,9 +165,10 @@ public:
         size_t dirty_count,
         size_t total_count,
         const uint256& block_hash,
-        const std::function<void(CoinsWriteSink&)>& emit_entries) override
+        const std::function<void(CoinsWriteSink&)>& emit_entries,
+        bool txid_prefix_grouped = false) override
     {
-        CCoinsView::BatchWriteEntries(dirty_count, total_count, block_hash, emit_entries);
+        CCoinsView::BatchWriteEntries(dirty_count, total_count, block_hash, emit_entries, txid_prefix_grouped);
     }
 
     //! Non-caching single-key cache lookup distinguishing ABSENT / LIVE / TOMBSTONE.

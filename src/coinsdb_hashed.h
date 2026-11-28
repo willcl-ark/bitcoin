@@ -71,7 +71,6 @@ struct StoreSnapshot {
 struct HashedCoinsViewOptions {
     uint64_t min_l1_merge_bytes{64_MiB};
     size_t max_l0_runs{MAX_L0_RUNS};
-    uint64_t spool_threshold_bytes{256_MiB};
     int simulate_crash_ratio{0};
     bool deterministic_keys{false};
 };
@@ -138,12 +137,33 @@ class HashedCoinsViewDB final : public CCoinsView
         const std::vector<std::shared_ptr<const HashTableFile>>& new_files,
         const std::vector<std::shared_ptr<const HashTableFile>>& replaced_files) EXCLUSIVE_LOCKS_REQUIRED(m_write_mutex);
 
+    void CommitEmptyMutationLocked(
+        const std::shared_ptr<const StoreSnapshot>& old_snap,
+        const uint256& block_hash) EXCLUSIVE_LOCKS_REQUIRED(m_write_mutex);
+
+    void CommitL0FileLocked(
+        const std::shared_ptr<const StoreSnapshot>& old_snap,
+        const std::shared_ptr<StoreSnapshot>& new_snap,
+        std::shared_ptr<const HashTableFile> new_l0,
+        bool consolidate_l0,
+        size_t op_count) EXCLUSIVE_LOCKS_REQUIRED(m_write_mutex);
+
     void MergeIntoL1Locked(
         const std::shared_ptr<const StoreSnapshot>& old_snap,
         const uint256& block_hash,
-        std::array<std::vector<PendingOp>, NUM_SHARDS>* in_ram_sharded,
-        const std::array<std::string, NUM_SHARDS>* spool_files,
-        const std::array<uint64_t, NUM_SHARDS>* spool_sizes) EXCLUSIVE_LOCKS_REQUIRED(m_write_mutex);
+        std::array<FlatBatch, NUM_SHARDS>* in_ram_sharded) EXCLUSIVE_LOCKS_REQUIRED(m_write_mutex);
+
+    void StreamGroupedToL1Locked(
+        const std::shared_ptr<const StoreSnapshot>& old_snap,
+        size_t dirty_count,
+        const uint256& block_hash,
+        const std::function<void(CoinsWriteSink&)>& emit_entries) EXCLUSIVE_LOCKS_REQUIRED(m_write_mutex);
+
+    void StreamGroupedToL0Locked(
+        const std::shared_ptr<const StoreSnapshot>& old_snap,
+        size_t dirty_count,
+        const uint256& block_hash,
+        const std::function<void(CoinsWriteSink&)>& emit_entries) EXCLUSIVE_LOCKS_REQUIRED(m_write_mutex);
 
 public:
     explicit HashedCoinsViewDB(DBParams db_params, HashedCoinsViewOptions options = {});
@@ -163,7 +183,8 @@ public:
         size_t dirty_count,
         size_t total_count,
         const uint256& block_hash,
-        const std::function<void(CoinsWriteSink&)>& emit_entries) override EXCLUSIVE_LOCKS_REQUIRED(!m_write_mutex);
+        const std::function<void(CoinsWriteSink&)>& emit_entries,
+        bool txid_prefix_grouped = false) override EXCLUSIVE_LOCKS_REQUIRED(!m_write_mutex);
     size_t EstimateSize() const override;
     bool NeedsSortedBatchWrites() const noexcept override { return false; }
 
@@ -181,7 +202,7 @@ public:
     /** Return true if `dir` contains a hashed coinsdb superblock (`superblock.0` or `superblock.1`). */
     [[nodiscard]] static bool ExistsAt(const fs::path& dir);
 
-    /** Remove all hashed coinsdb files (superblocks, shard/L0 tables, temp spools) from `dir`. */
+    /** Remove all hashed coinsdb files (superblocks, shard/L0 tables) from `dir`. */
     static void Destroy(const fs::path& dir);
 };
 

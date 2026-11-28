@@ -7,9 +7,7 @@
 #include <crypto/common.h>
 #include <logging/timer.h>
 #include <random.h>
-#include <serialize.h>
 #include <span.h>
-#include <streams.h>
 #include <tinyformat.h>
 #include <util/check.h>
 #include <util/log.h>
@@ -17,9 +15,10 @@
 
 #include <algorithm>
 #include <cassert>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
-#include <exception>
+#include <deque>
 #include <set>
 #include <system_error>
 #include <thread>
@@ -47,20 +46,9 @@ std::string L0Filename(uint64_t generation)
     return strprintf("l0_g%016x.ht", generation);
 }
 
-std::string SpoolFilename(uint64_t batch_id, uint32_t shard_id)
-{
-    return strprintf("spool_b%016x_s%02u.tmp", batch_id, shard_id);
-}
-
 bool IsManagedDataFilename(const std::string& name)
 {
-    if (name.ends_with(".ht") && (name.starts_with("l0_") || name.starts_with("l1_"))) {
-        return true;
-    }
-    if (name.ends_with(".tmp") && name.starts_with("spool_")) {
-        return true;
-    }
-    return false;
+    return name.ends_with(".ht") && (name.starts_with("l0_") || name.starts_with("l1_"));
 }
 
 void RecomputeSnapshotStats(StoreSnapshot& snap) noexcept
@@ -83,71 +71,6 @@ void RecomputeSnapshotStats(StoreSnapshot& snap) noexcept
     snap.total_l1_bytes = l1_bytes;
     snap.total_l0_bytes = l0_bytes;
     snap.total_live_entries = live_entries;
-}
-
-bool WriteSpoolOp(SeqWriter& writer, const PendingOp& op, std::vector<unsigned char>& scratch, std::string& err)
-{
-    scratch.clear();
-    scratch.resize(4 + 8 + 1); // [len(4)][hash(8)][is_erase(1)]
-    WriteLE64(scratch.data() + 4, op.hash);
-    scratch[12] = op.is_erase ? 1 : 0;
-
-    VectorWriter vw{scratch, 13};
-    uint32_t vout = op.outpoint.n;
-    vw << op.outpoint.hash << VARINT(vout);
-    if (!op.is_erase) {
-        vw << op.coin;
-    }
-    const uint32_t payload_len = static_cast<uint32_t>(scratch.size() - 4);
-    WriteLE32(scratch.data(), payload_len);
-    return writer.Write(std::as_bytes(std::span{scratch}), err);
-}
-
-bool ReadSpoolFile(FileStore& store, const std::string& filename, std::vector<PendingOp>& out, std::string& err)
-{
-    out.clear();
-    auto reader = store.OpenSeqRead(filename, err);
-    if (!reader) return false;
-    const uint64_t total_size = reader->Size();
-    std::vector<std::byte> rec_buf;
-    std::array<std::byte, 4> len_buf{};
-
-    while (reader->Offset() < total_size) {
-        if (!reader->Read(len_buf, err)) return false;
-        const uint32_t rec_len = ReadLE32(len_buf.data());
-        if (rec_len < 9 || rec_len > 64 * 1024 * 1024) {
-            err = strprintf("corrupt spool record length %u in %s", rec_len, filename);
-            return false;
-        }
-        rec_buf.resize(rec_len);
-        if (!reader->Read(rec_buf, err)) return false;
-
-        PendingOp op;
-        op.hash = ReadLE64(rec_buf.data());
-        op.is_erase = (rec_buf[8] != std::byte{0});
-        try {
-            SpanReader sr{std::span<const std::byte>{rec_buf}.subspan(9)};
-            sr >> op.outpoint.hash >> VARINT(op.outpoint.n);
-            if (!op.is_erase) {
-                sr >> op.coin;
-            }
-            if (!sr.empty()) {
-                err = strprintf("trailing bytes in spool record (%s)", filename);
-                return false;
-            }
-        } catch (const std::exception& e) {
-            err = strprintf("corrupt spool record in %s: %s", filename, e.what());
-            return false;
-        }
-        out.push_back(std::move(op));
-    }
-    return true;
-}
-
-uint64_t EstimateOpBytes(const PendingOp& op) noexcept
-{
-    if (op.is_erase) return 40;
-    return 80 + op.coin.out.scriptPubKey.size();
 }
 
 /** Sequential O(1)-snapshot cursor iterating all live coins across L0 and L1. */
@@ -721,395 +644,25 @@ void HashedCoinsViewDB::CommitSnapshot(
     (void)old_snap;
 }
 
-void HashedCoinsViewDB::MergeIntoL1Locked(
+void HashedCoinsViewDB::CommitEmptyMutationLocked(
     const std::shared_ptr<const StoreSnapshot>& old_snap,
-    const uint256& block_hash,
-    std::array<std::vector<PendingOp>, NUM_SHARDS>* in_ram_sharded,
-    const std::array<std::string, NUM_SHARDS>* spool_files,
-    const std::array<uint64_t, NUM_SHARDS>* spool_sizes)
+    const uint256& block_hash)
 {
     AssertLockHeld(m_write_mutex);
-
-    auto new_snap = std::make_shared<StoreSnapshot>();
-    new_snap->store = m_store;
-    new_snap->superblock = old_snap->superblock;
+    auto new_snap = std::make_shared<StoreSnapshot>(*old_snap);
     new_snap->superblock.generation = old_snap->superblock.generation + 1;
     new_snap->superblock.best_block_hash = block_hash;
-    new_snap->superblock.l0_runs.clear();
-    new_snap->hasher = old_snap->hasher;
-    new_snap->l1_shards = old_snap->l1_shards;
-
-    const bool has_l0 = !old_snap->l0_runs.empty();
-
-    std::vector<uint32_t> shards_to_merge;
-    shards_to_merge.reserve(NUM_SHARDS);
-    std::array<uint64_t, NUM_SHARDS> new_gens{};
-    uint64_t est_work_bytes{0};
-    uint64_t max_spool_bytes{0};
-
-    for (uint32_t s = 0; s < NUM_SHARDS; ++s) {
-        const bool has_incoming =
-            (in_ram_sharded && !(*in_ram_sharded)[s].empty()) ||
-            (spool_sizes && (*spool_sizes)[s] > 0);
-        if (!has_l0 && !has_incoming) {
-            continue; // Unchanged shard keeps its existing L1 file untouched.
-        }
-        shards_to_merge.push_back(s);
-        new_gens[s] = new_snap->superblock.next_file_gen++;
-        if (old_snap->l1_shards[s]) est_work_bytes += old_snap->l1_shards[s]->FileSize();
-        if (spool_sizes) {
-            est_work_bytes += (*spool_sizes)[s];
-            max_spool_bytes = std::max(max_spool_bytes, (*spool_sizes)[s]);
-        } else if (in_ram_sharded) {
-            est_work_bytes += (*in_ram_sharded)[s].size() * 80;
-        }
-    }
-    est_work_bytes += old_snap->total_l0_bytes;
-
-    std::array<std::shared_ptr<const HashTableFile>, NUM_SHARDS> merged_outputs;
-    Mutex err_mutex;
-    std::string first_err;
-    std::atomic<bool> failed{false};
-    std::atomic<size_t> next_task{0};
-
-    auto cleanup_spools = [&]() {
-        if (!spool_files) return;
-        for (uint32_t s = 0; s < NUM_SHARDS; ++s) {
-            if (!(*spool_files)[s].empty()) {
-                std::string ignored;
-                (void)m_store->RemoveFile((*spool_files)[s], ignored);
-            }
-        }
-    };
-
-    auto merge_one_shard = [&](uint32_t s) {
-        std::vector<PendingOp> local_ops;
-        std::span<const PendingOp> ops_span;
-        std::string local_err;
-
-        if (spool_files && !(*spool_files)[s].empty()) {
-            if (!ReadSpoolFile(*m_store, (*spool_files)[s], local_ops, local_err)) {
-                LOCK(err_mutex);
-                if (first_err.empty()) first_err = local_err;
-                failed.store(true, std::memory_order_release);
-                return;
-            }
-            ops_span = local_ops;
-        } else if (in_ram_sharded) {
-            ops_span = (*in_ram_sharded)[s];
-        }
-
-        MergeParams mp;
-        mp.store = m_store;
-        mp.output_filename = L1Filename(s, new_gens[s]);
-        mp.target_shard = s;
-        mp.generation = new_gens[s];
-        mp.hasher = old_snap->hasher;
-        mp.obfuscation_key = old_snap->superblock.obfuscation_key;
-        mp.inputs.reserve(old_snap->l0_runs.size() + 1);
-        for (const auto& run : old_snap->l0_runs) {
-            mp.inputs.push_back(run);
-        }
-        if (old_snap->l1_shards[s]) {
-            mp.inputs.push_back(old_snap->l1_shards[s]);
-        }
-        mp.incoming_ops = ops_span;
-        mp.keep_tombstones = false;
-        mp.build_bloom = false;
-
-        auto out = MergeShard(mp, local_err);
-        if (!local_err.empty()) {
-            LOCK(err_mutex);
-            if (first_err.empty()) first_err = local_err;
-            failed.store(true, std::memory_order_release);
-            return;
-        }
-
-        merged_outputs[s] = std::move(out);
-
-        // Free per-shard incoming ops / temp spool immediately to keep peak RAM and disk bounded.
-        if (spool_files && !(*spool_files)[s].empty()) {
-            std::string ignored;
-            (void)m_store->RemoveFile((*spool_files)[s], ignored);
-        } else if (in_ram_sharded) {
-            std::vector<PendingOp>{}.swap((*in_ram_sharded)[s]);
-        }
-    };
-
-    const unsigned hw = std::max<unsigned>(1, std::thread::hardware_concurrency());
-    size_t max_workers = (hw <= 4) ? std::min<size_t>(2, hw) : 4;
-    if (max_spool_bytes > 128_MiB) {
-        max_workers = std::min<size_t>(max_workers, 2);
-    }
-    const size_t num_workers = (shards_to_merge.size() <= 1 || (!spool_files && est_work_bytes < uint64_t{256} * 1024))
-        ? 1
-        : std::min(max_workers, shards_to_merge.size());
-
-    auto worker_loop = [&]() {
-        while (!failed.load(std::memory_order_acquire)) {
-            const size_t idx = next_task.fetch_add(1, std::memory_order_relaxed);
-            if (idx >= shards_to_merge.size()) break;
-            merge_one_shard(shards_to_merge[idx]);
-        }
-    };
-
-    if (num_workers == 1) {
-        worker_loop();
-    } else {
-        std::vector<std::thread> workers;
-        workers.reserve(num_workers - 1);
-        for (size_t w = 0; w + 1 < num_workers; ++w) {
-            workers.emplace_back([&, w]() {
-                util::ThreadRename(strprintf("coinsdb-mrg-%u", w));
-                worker_loop();
-            });
-        }
-        worker_loop();
-        for (auto& t : workers) t.join();
-    }
-
-    cleanup_spools();
-
-    if (failed.load(std::memory_order_acquire)) {
-        for (const auto& out : merged_outputs) {
-            if (out) out->MarkObsolete();
-        }
-        throw dbwrapper_error(strprintf("Hashed coinsdb L1 merge failed: %s", first_err));
-    }
-
-    std::vector<std::shared_ptr<const HashTableFile>> replaced_files;
-    replaced_files.reserve(old_snap->l0_runs.size() + shards_to_merge.size());
-    for (const auto& run : old_snap->l0_runs) {
-        if (run) replaced_files.push_back(run);
-    }
-
-    std::vector<std::shared_ptr<const HashTableFile>> new_files;
-    new_files.reserve(shards_to_merge.size());
-    for (uint32_t s : shards_to_merge) {
-        if (old_snap->l1_shards[s]) {
-            replaced_files.push_back(old_snap->l1_shards[s]);
-        }
-        if (merged_outputs[s]) {
-            new_snap->superblock.l1_shards[s] = Superblock::ShardMeta{
-                .generation = merged_outputs[s]->Header().generation,
-                .num_pages = merged_outputs[s]->Header().num_pages,
-            };
-            new_files.push_back(merged_outputs[s]);
-            new_snap->l1_shards[s] = std::move(merged_outputs[s]);
-        } else {
-            new_snap->superblock.l1_shards[s] = Superblock::ShardMeta{0, 0};
-            new_snap->l1_shards[s].reset();
-        }
-    }
-
-    CommitSnapshot(old_snap, new_snap, new_files, replaced_files);
-
-    TrimHeapAfterFlush();
+    CommitSnapshot(old_snap, new_snap, {}, {});
 }
 
-void HashedCoinsViewDB::BatchWriteEntries(
-    size_t dirty_count,
-    size_t total_count,
-    const uint256& block_hash,
-    const std::function<void(CoinsWriteSink&)>& emit_entries)
+void HashedCoinsViewDB::CommitL0FileLocked(
+    const std::shared_ptr<const StoreSnapshot>& old_snap,
+    const std::shared_ptr<StoreSnapshot>& new_snap,
+    std::shared_ptr<const HashTableFile> new_l0,
+    bool consolidate_l0,
+    size_t op_count)
 {
-    assert(!block_hash.IsNull());
-    LOCK(m_write_mutex);
-
-    LOG_TIME_MILLIS_WITH_CATEGORY(strprintf("write coins cache to hashed coinsdb (%d out of %d cached coins)",
-        dirty_count, total_count), BCLog::BENCH);
-
-    const auto old_snap = m_snapshot.Load();
-    const OutPointHasher& hasher = old_snap->hasher;
-    const uint64_t spool_batch_id = old_snap->superblock.generation + 1;
-
-    struct CollectingSink final : CoinsWriteSink {
-        FileStore& store;
-        const OutPointHasher& hasher;
-        uint64_t spool_threshold_bytes;
-        uint64_t spool_batch_id;
-
-        std::vector<PendingOp> in_ram;
-        uint64_t est_bytes{0};
-        size_t op_count{0};
-
-        bool spooled{false};
-        std::array<std::string, NUM_SHARDS> spool_files{};
-        std::array<std::unique_ptr<SeqWriter>, NUM_SHARDS> spool_writers{};
-        std::array<uint64_t, NUM_SHARDS> spool_sizes{};
-        std::vector<unsigned char> scratch;
-
-        CollectingSink(FileStore& st, const OutPointHasher& h, uint64_t threshold, uint64_t batch_id)
-            : store{st}, hasher{h}, spool_threshold_bytes{threshold}, spool_batch_id{batch_id} {}
-
-        void CleanupSpools() noexcept
-        {
-            for (uint32_t s = 0; s < NUM_SHARDS; ++s) {
-                if (spool_writers[s]) {
-                    std::string ignored;
-                    (void)spool_writers[s]->Close(ignored);
-                    spool_writers[s].reset();
-                }
-                if (!spool_files[s].empty()) {
-                    std::string ignored;
-                    (void)store.RemoveFile(spool_files[s], ignored);
-                    spool_files[s].clear();
-                }
-            }
-        }
-
-        void WriteToSpool(const PendingOp& op)
-        {
-            const uint32_t shard = OutPointHasher::ShardForHash(op.hash);
-            std::string err;
-            if (!spool_writers[shard]) {
-                spool_files[shard] = SpoolFilename(spool_batch_id, shard);
-                spool_writers[shard] = store.OpenSeqWrite(spool_files[shard], err);
-                if (!spool_writers[shard]) {
-                    CleanupSpools();
-                    throw dbwrapper_error(strprintf("Failed to create shard spool %s: %s", spool_files[shard], err));
-                }
-            }
-            if (!WriteSpoolOp(*spool_writers[shard], op, scratch, err)) {
-                CleanupSpools();
-                throw dbwrapper_error(strprintf("Failed to write shard spool %s: %s", spool_files[shard], err));
-            }
-            spool_sizes[shard] = spool_writers[shard]->BytesWritten();
-        }
-
-        void TransitionToSpool()
-        {
-            spooled = true;
-            for (const auto& op : in_ram) {
-                WriteToSpool(op);
-            }
-            std::vector<PendingOp>{}.swap(in_ram);
-        }
-
-        void PushOp(PendingOp&& op)
-        {
-            ++op_count;
-            est_bytes += EstimateOpBytes(op);
-            if (!spooled && est_bytes >= spool_threshold_bytes) {
-                TransitionToSpool();
-            }
-            if (spooled) {
-                WriteToSpool(op);
-            } else {
-                in_ram.push_back(std::move(op));
-            }
-        }
-
-        void Write(const COutPoint& outpoint, const Coin& coin) override
-        {
-            Assert(!coin.IsSpent());
-            PendingOp op;
-            op.hash = hasher.Hash(outpoint);
-            op.outpoint = outpoint;
-            op.coin = coin;
-            op.is_erase = false;
-            PushOp(std::move(op));
-        }
-
-        void Erase(const COutPoint& outpoint) override
-        {
-            PendingOp op;
-            op.hash = hasher.Hash(outpoint);
-            op.outpoint = outpoint;
-            op.is_erase = true;
-            PushOp(std::move(op));
-        }
-
-        void FinishSpools()
-        {
-            if (!spooled) return;
-            std::string err;
-            for (uint32_t s = 0; s < NUM_SHARDS; ++s) {
-                if (spool_writers[s]) {
-                    spool_sizes[s] = spool_writers[s]->BytesWritten();
-                    if (!spool_writers[s]->Close(err)) {
-                        CleanupSpools();
-                        throw dbwrapper_error(strprintf("Failed to close shard spool %s: %s", spool_files[s], err));
-                    }
-                    spool_writers[s].reset();
-                }
-            }
-        }
-    } sink{*m_store, hasher, m_options.spool_threshold_bytes, spool_batch_id};
-
-    if (dirty_count > 0 && dirty_count * 80 < m_options.spool_threshold_bytes) {
-        sink.in_ram.reserve(dirty_count);
-    }
-
-    try {
-        emit_entries(sink);
-        sink.FinishSpools();
-    } catch (...) {
-        sink.CleanupSpools();
-        throw;
-    }
-
-    // Case 0: No coin mutations; commit updated best_block_hash in the superblock only.
-    if (sink.op_count == 0) {
-        auto new_snap = std::make_shared<StoreSnapshot>(*old_snap);
-        new_snap->superblock.generation = old_snap->superblock.generation + 1;
-        new_snap->superblock.best_block_hash = block_hash;
-        CommitSnapshot(old_snap, new_snap, {}, {});
-        return;
-    }
-
-    const uint64_t merge_threshold = std::max(m_options.min_l1_merge_bytes, old_snap->total_l1_bytes / 4);
-
-    // Case 1: Large flush (or accumulated L0 + incoming crosses merge threshold) -> merge directly into L1.
-    if (sink.spooled || (old_snap->total_l0_bytes + sink.est_bytes >= merge_threshold)) {
-        if (sink.spooled) {
-            MergeIntoL1Locked(old_snap, block_hash, /*in_ram_sharded=*/nullptr, &sink.spool_files, &sink.spool_sizes);
-        } else {
-            std::array<std::vector<PendingOp>, NUM_SHARDS> sharded;
-            for (auto& op : sink.in_ram) {
-                const uint32_t s = OutPointHasher::ShardForHash(op.hash);
-                sharded[s].push_back(std::move(op));
-            }
-            std::vector<PendingOp>{}.swap(sink.in_ram);
-            MergeIntoL1Locked(old_snap, block_hash, &sharded, /*spool_files=*/nullptr, /*spool_sizes=*/nullptr);
-        }
-        LogDebug(BCLog::COINDB, "Committed %u changed outputs directly to hashed L1 (gen=%u)",
-                 sink.op_count, m_snapshot.Load()->superblock.generation);
-        return;
-    }
-
-    // Case 2 / Case 3: L0 consolidation (at MAX_L0_RUNS) or L0 append.
-    const bool consolidate_l0 = (old_snap->l0_runs.size() >= m_options.max_l0_runs);
-
-    auto new_snap = std::make_shared<StoreSnapshot>();
-    new_snap->store = m_store;
-    new_snap->superblock = old_snap->superblock;
-    new_snap->superblock.generation = old_snap->superblock.generation + 1;
-    new_snap->superblock.best_block_hash = block_hash;
-    new_snap->hasher = old_snap->hasher;
-    new_snap->l1_shards = old_snap->l1_shards;
-
-    const uint64_t new_l0_gen = new_snap->superblock.next_file_gen++;
-    MergeParams mp;
-    mp.store = m_store;
-    mp.output_filename = L0Filename(new_l0_gen);
-    mp.target_shard = ALL_SHARDS;
-    mp.generation = new_l0_gen;
-    mp.hasher = old_snap->hasher;
-    mp.obfuscation_key = old_snap->superblock.obfuscation_key;
-    if (consolidate_l0) {
-        mp.inputs = old_snap->l0_runs; // newest-to-oldest
-    }
-    mp.incoming_ops = sink.in_ram;
-    mp.keep_tombstones = true;
-    mp.build_bloom = true;
-
-    std::string err;
-    auto new_l0 = MergeShard(mp, err);
-    std::vector<PendingOp>{}.swap(sink.in_ram);
-    if (!err.empty()) {
-        throw dbwrapper_error(strprintf("Hashed coinsdb L0 write failed: %s", err));
-    }
+    AssertLockHeld(m_write_mutex);
 
     std::vector<std::shared_ptr<const HashTableFile>> replaced_files;
     if (consolidate_l0) {
@@ -1146,10 +699,675 @@ void HashedCoinsViewDB::BatchWriteEntries(
 
     TrimHeapAfterFlush();
     LogDebug(BCLog::COINDB, "Committed %u changed outputs to hashed L0 (%s, runs=%u, gen=%u)",
-             sink.op_count,
+             op_count,
              consolidate_l0 ? "consolidated" : "appended",
              new_snap->l0_runs.size(),
              new_snap->superblock.generation);
+}
+
+void HashedCoinsViewDB::MergeIntoL1Locked(
+    const std::shared_ptr<const StoreSnapshot>& old_snap,
+    const uint256& block_hash,
+    std::array<FlatBatch, NUM_SHARDS>* in_ram_sharded)
+{
+    AssertLockHeld(m_write_mutex);
+
+    auto new_snap = std::make_shared<StoreSnapshot>();
+    new_snap->store = m_store;
+    new_snap->superblock = old_snap->superblock;
+    new_snap->superblock.generation = old_snap->superblock.generation + 1;
+    new_snap->superblock.best_block_hash = block_hash;
+    new_snap->superblock.l0_runs.clear();
+    new_snap->hasher = old_snap->hasher;
+    new_snap->l1_shards = old_snap->l1_shards;
+
+    const bool has_l0 = !old_snap->l0_runs.empty();
+
+    std::vector<uint32_t> shards_to_merge;
+    shards_to_merge.reserve(NUM_SHARDS);
+    std::array<uint64_t, NUM_SHARDS> new_gens{};
+    uint64_t est_work_bytes{0};
+
+    for (uint32_t s = 0; s < NUM_SHARDS; ++s) {
+        const bool has_incoming = (in_ram_sharded && !(*in_ram_sharded)[s].Empty());
+        if (!has_l0 && !has_incoming) {
+            continue; // Unchanged shard keeps its existing L1 file untouched.
+        }
+        shards_to_merge.push_back(s);
+        new_gens[s] = new_snap->superblock.next_file_gen++;
+        if (old_snap->l1_shards[s]) est_work_bytes += old_snap->l1_shards[s]->FileSize();
+        if (in_ram_sharded) est_work_bytes += (*in_ram_sharded)[s].ByteSize();
+    }
+    est_work_bytes += old_snap->total_l0_bytes;
+
+    std::array<std::shared_ptr<const HashTableFile>, NUM_SHARDS> merged_outputs;
+    Mutex err_mutex;
+    std::string first_err;
+    std::atomic<bool> failed{false};
+    std::atomic<size_t> next_task{0};
+
+    auto merge_one_shard = [&](uint32_t s) {
+        FlatBatch empty_batch;
+        FlatBatch& batch = in_ram_sharded ? (*in_ram_sharded)[s] : empty_batch;
+
+        MergeParams mp;
+        mp.store = m_store;
+        mp.output_filename = L1Filename(s, new_gens[s]);
+        mp.target_shard = s;
+        mp.generation = new_gens[s];
+        mp.hasher = old_snap->hasher;
+        mp.obfuscation_key = old_snap->superblock.obfuscation_key;
+        mp.inputs = old_snap->l0_runs;
+        if (old_snap->l1_shards[s]) {
+            mp.inputs.push_back(old_snap->l1_shards[s]);
+        }
+        mp.keep_tombstones = false;
+        mp.build_bloom = false;
+
+        std::string local_err;
+        auto out = MergeShard(mp, batch, local_err);
+        if (!local_err.empty()) {
+            LOCK(err_mutex);
+            if (first_err.empty()) first_err = local_err;
+            failed.store(true, std::memory_order_release);
+            return;
+        }
+        merged_outputs[s] = std::move(out);
+    };
+
+    const unsigned hw = std::max<unsigned>(1, std::thread::hardware_concurrency());
+    const size_t max_workers = (hw <= 4) ? std::min<size_t>(2, hw) : 4;
+    const size_t num_workers = (shards_to_merge.size() <= 1 || est_work_bytes < uint64_t{256} * 1024)
+        ? 1
+        : std::min(max_workers, shards_to_merge.size());
+
+    auto worker_loop = [&]() {
+        while (!failed.load(std::memory_order_acquire)) {
+            const size_t idx = next_task.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= shards_to_merge.size()) break;
+            merge_one_shard(shards_to_merge[idx]);
+        }
+    };
+
+    if (num_workers == 1) {
+        worker_loop();
+    } else {
+        std::vector<std::thread> workers;
+        workers.reserve(num_workers - 1);
+        for (size_t w = 0; w + 1 < num_workers; ++w) {
+            workers.emplace_back([&, w]() {
+                util::ThreadRename(strprintf("coinsdb-mrg-%u", w));
+                worker_loop();
+            });
+        }
+        worker_loop();
+        for (auto& t : workers) t.join();
+    }
+
+    if (failed.load(std::memory_order_acquire)) {
+        for (const auto& out : merged_outputs) {
+            if (out) out->MarkObsolete();
+        }
+        throw dbwrapper_error(strprintf("Hashed coinsdb L1 merge failed: %s", first_err));
+    }
+
+    std::vector<std::shared_ptr<const HashTableFile>> replaced_files;
+    replaced_files.reserve(old_snap->l0_runs.size() + shards_to_merge.size());
+    for (const auto& run : old_snap->l0_runs) {
+        if (run) replaced_files.push_back(run);
+    }
+
+    std::vector<std::shared_ptr<const HashTableFile>> new_files;
+    new_files.reserve(shards_to_merge.size());
+    for (uint32_t s : shards_to_merge) {
+        if (old_snap->l1_shards[s]) {
+            replaced_files.push_back(old_snap->l1_shards[s]);
+        }
+        if (merged_outputs[s]) {
+            new_snap->superblock.l1_shards[s] = Superblock::ShardMeta{
+                .generation = merged_outputs[s]->Header().generation,
+                .num_pages = merged_outputs[s]->Header().num_pages,
+            };
+            new_files.push_back(merged_outputs[s]);
+            new_snap->l1_shards[s] = std::move(merged_outputs[s]);
+        } else {
+            new_snap->superblock.l1_shards[s] = Superblock::ShardMeta{0, 0};
+            new_snap->l1_shards[s].reset();
+        }
+    }
+
+    CommitSnapshot(old_snap, new_snap, new_files, replaced_files);
+    TrimHeapAfterFlush();
+}
+
+void HashedCoinsViewDB::StreamGroupedToL1Locked(
+    const std::shared_ptr<const StoreSnapshot>& old_snap,
+    size_t dirty_count,
+    const uint256& block_hash,
+    const std::function<void(CoinsWriteSink&)>& emit_entries)
+{
+    AssertLockHeld(m_write_mutex);
+
+    auto new_snap = std::make_shared<StoreSnapshot>();
+    new_snap->store = m_store;
+    new_snap->superblock = old_snap->superblock;
+    new_snap->superblock.generation = old_snap->superblock.generation + 1;
+    new_snap->superblock.best_block_hash = block_hash;
+    new_snap->superblock.l0_runs.clear();
+    new_snap->hasher = old_snap->hasher;
+    new_snap->l1_shards = old_snap->l1_shards;
+
+    const bool has_l0 = !old_snap->l0_runs.empty();
+    const OutPointHasher& hasher = old_snap->hasher;
+
+    const size_t est_entries_per_shard = std::max<size_t>(dirty_count / NUM_SHARDS, 64);
+    const unsigned hw = std::max<unsigned>(1, std::thread::hardware_concurrency());
+    const size_t num_workers = (hw <= 4) ? std::min<size_t>(2, hw) : 4;
+    // Bound in-flight shards (workers + queued) so peak transient RAM stays small even on dbcache=32000.
+    const size_t max_in_flight = (est_entries_per_shard > 2'000'000)
+        ? std::min<size_t>(num_workers, 3)
+        : num_workers;
+
+    struct ShardJob {
+        uint32_t shard_id{0};
+        uint64_t generation{0};
+        FlatBatch batch;
+    };
+
+    struct Pipeline {
+        Mutex mutex;
+        std::condition_variable cv_not_empty;
+        std::condition_variable cv_not_full;
+        std::deque<ShardJob> queue GUARDED_BY(mutex);
+        size_t in_flight GUARDED_BY(mutex){0};
+        bool producer_done GUARDED_BY(mutex){false};
+        bool failed GUARDED_BY(mutex){false};
+        std::string first_err GUARDED_BY(mutex);
+        std::array<std::shared_ptr<const HashTableFile>, NUM_SHARDS> outputs;
+
+        bool WaitAndPop(ShardJob& out_job) EXCLUSIVE_LOCKS_REQUIRED(!mutex)
+        {
+            WAIT_LOCK(mutex, lock);
+            cv_not_empty.wait(lock, [this]() EXCLUSIVE_LOCKS_REQUIRED(mutex) {
+                return failed || producer_done || !queue.empty();
+            });
+            if (failed || queue.empty()) return false;
+            out_job = std::move(queue.front());
+            queue.pop_front();
+            return true;
+        }
+
+        bool PushJob(ShardJob&& job, size_t max_in_flight) EXCLUSIVE_LOCKS_REQUIRED(!mutex)
+        {
+            {
+                WAIT_LOCK(mutex, lock);
+                cv_not_full.wait(lock, [this, max_in_flight]() EXCLUSIVE_LOCKS_REQUIRED(mutex) {
+                    return failed || in_flight < max_in_flight;
+                });
+                if (failed) {
+                    job.batch.ClearAndRelease();
+                    return false;
+                }
+                queue.push_back(std::move(job));
+                ++in_flight;
+            }
+            cv_not_empty.notify_one();
+            return true;
+        }
+
+        void CompleteJob(uint32_t shard_id, std::shared_ptr<const HashTableFile> out, const std::string& local_err) EXCLUSIVE_LOCKS_REQUIRED(!mutex)
+        {
+            {
+                LOCK(mutex);
+                --in_flight;
+                if (!local_err.empty()) {
+                    if (first_err.empty()) first_err = local_err;
+                    failed = true;
+                    cv_not_empty.notify_all();
+                } else {
+                    outputs[shard_id] = std::move(out);
+                }
+            }
+            cv_not_full.notify_one();
+        }
+
+        void SignalStop(bool abort_now) EXCLUSIVE_LOCKS_REQUIRED(!mutex)
+        {
+            {
+                LOCK(mutex);
+                if (abort_now) failed = true;
+                producer_done = true;
+            }
+            cv_not_empty.notify_all();
+            cv_not_full.notify_all();
+        }
+    } pipe;
+
+    auto worker_fn = [&]() {
+        ShardJob job;
+        while (pipe.WaitAndPop(job)) {
+            MergeParams mp;
+            mp.store = m_store;
+            mp.output_filename = L1Filename(job.shard_id, job.generation);
+            mp.target_shard = job.shard_id;
+            mp.generation = job.generation;
+            mp.hasher = hasher;
+            mp.obfuscation_key = old_snap->superblock.obfuscation_key;
+            mp.inputs = old_snap->l0_runs;
+            if (old_snap->l1_shards[job.shard_id]) {
+                mp.inputs.push_back(old_snap->l1_shards[job.shard_id]);
+            }
+            mp.keep_tombstones = false;
+            mp.build_bloom = false;
+
+            std::string local_err;
+            auto out = MergeShard(mp, job.batch, local_err);
+            job.batch.ClearAndRelease();
+            pipe.CompleteJob(job.shard_id, std::move(out), local_err);
+        }
+    };
+
+    std::vector<std::thread> workers;
+    workers.reserve(num_workers);
+    for (size_t w = 0; w < num_workers; ++w) {
+        workers.emplace_back([&, w]() {
+            util::ThreadRename(strprintf("coinsdb-mrg-%u", w));
+            worker_fn();
+        });
+    }
+
+    auto shutdown_workers = [&](bool abort_now) noexcept {
+        pipe.SignalStop(abort_now);
+        for (auto& t : workers) {
+            if (t.joinable()) t.join();
+        }
+    };
+
+    std::vector<uint32_t> dispatched_shards;
+    dispatched_shards.reserve(NUM_SHARDS);
+
+    auto dispatch_shard = [&](uint32_t s, FlatBatch&& batch) -> bool {
+        if (batch.Empty() && !has_l0) return true;
+        dispatched_shards.push_back(s);
+        const uint64_t gen = new_snap->superblock.next_file_gen++;
+        return pipe.PushJob(ShardJob{s, gen, std::move(batch)}, max_in_flight);
+    };
+
+    const size_t reserve_entries = est_entries_per_shard + est_entries_per_shard / 8;
+
+    struct GroupedL1Sink final : CoinsWriteSink {
+        const OutPointHasher& hasher;
+        std::function<bool(uint32_t, FlatBatch&&)> dispatch;
+        size_t reserve_entries;
+        uint32_t cur_shard{0};
+        bool started{false};
+        bool aborted{false};
+        size_t op_count{0};
+        FlatBatch cur_batch;
+
+        GroupedL1Sink(const OutPointHasher& h, std::function<bool(uint32_t, FlatBatch&&)> d, size_t rev)
+            : hasher{h}, dispatch{std::move(d)}, reserve_entries{rev} {}
+
+        void PrepareShard(uint32_t s)
+        {
+            if (aborted) return;
+            if (!started) {
+                started = true;
+                for (uint32_t u = 0; u < s; ++u) {
+                    if (!dispatch(u, FlatBatch{})) {
+                        aborted = true;
+                        return;
+                    }
+                }
+                cur_shard = s;
+                cur_batch.Reserve(reserve_entries, reserve_entries * 68);
+                return;
+            }
+            Assert(s >= cur_shard);
+            if (s == cur_shard) return;
+            if (!dispatch(cur_shard, std::move(cur_batch))) {
+                aborted = true;
+                return;
+            }
+            cur_batch = FlatBatch{};
+            for (uint32_t u = cur_shard + 1; u < s; ++u) {
+                if (!dispatch(u, FlatBatch{})) {
+                    aborted = true;
+                    return;
+                }
+            }
+            cur_shard = s;
+            cur_batch.Reserve(reserve_entries, reserve_entries * 68);
+        }
+
+        void Write(const COutPoint& outpoint, const Coin& coin) override
+        {
+            Assert(!coin.IsSpent());
+            if (aborted) return;
+            const uint32_t s = OutPointHasher::ShardForOutPoint(outpoint);
+            PrepareShard(s);
+            if (aborted) return;
+            cur_batch.AddWrite(hasher.Hash(outpoint), outpoint, coin);
+            ++op_count;
+        }
+
+        void Erase(const COutPoint& outpoint) override
+        {
+            if (aborted) return;
+            const uint32_t s = OutPointHasher::ShardForOutPoint(outpoint);
+            PrepareShard(s);
+            if (aborted) return;
+            cur_batch.AddErase(hasher.Hash(outpoint), outpoint);
+            ++op_count;
+        }
+    } sink{hasher, dispatch_shard, reserve_entries};
+
+    try {
+        emit_entries(sink);
+        if (!sink.aborted && (sink.op_count > 0 || has_l0)) {
+            if (sink.started) {
+                if (dispatch_shard(sink.cur_shard, std::move(sink.cur_batch))) {
+                    for (uint32_t u = sink.cur_shard + 1; u < NUM_SHARDS; ++u) {
+                        if (!dispatch_shard(u, FlatBatch{})) break;
+                    }
+                }
+            } else {
+                for (uint32_t u = 0; u < NUM_SHARDS; ++u) {
+                    if (!dispatch_shard(u, FlatBatch{})) break;
+                }
+            }
+        }
+        sink.cur_batch.ClearAndRelease();
+    } catch (...) {
+        sink.cur_batch.ClearAndRelease();
+        shutdown_workers(/*abort_now=*/true);
+        for (const auto& out : pipe.outputs) {
+            if (out) out->MarkObsolete();
+        }
+        throw;
+    }
+
+    shutdown_workers(/*abort_now=*/false);
+
+    bool did_fail{false};
+    std::string err_msg;
+    {
+        LOCK(pipe.mutex);
+        did_fail = pipe.failed;
+        err_msg = pipe.first_err;
+    }
+    if (did_fail) {
+        for (const auto& out : pipe.outputs) {
+            if (out) out->MarkObsolete();
+        }
+        throw dbwrapper_error(strprintf("Hashed coinsdb streaming L1 merge failed: %s", err_msg));
+    }
+
+    if (sink.op_count == 0 && !has_l0) {
+        CommitEmptyMutationLocked(old_snap, block_hash);
+        return;
+    }
+
+    std::vector<std::shared_ptr<const HashTableFile>> replaced_files;
+    replaced_files.reserve(old_snap->l0_runs.size() + dispatched_shards.size());
+    for (const auto& run : old_snap->l0_runs) {
+        if (run) replaced_files.push_back(run);
+    }
+
+    std::vector<std::shared_ptr<const HashTableFile>> new_files;
+    new_files.reserve(dispatched_shards.size());
+    for (uint32_t s : dispatched_shards) {
+        if (old_snap->l1_shards[s]) {
+            replaced_files.push_back(old_snap->l1_shards[s]);
+        }
+        if (pipe.outputs[s]) {
+            new_snap->superblock.l1_shards[s] = Superblock::ShardMeta{
+                .generation = pipe.outputs[s]->Header().generation,
+                .num_pages = pipe.outputs[s]->Header().num_pages,
+            };
+            new_files.push_back(pipe.outputs[s]);
+            new_snap->l1_shards[s] = std::move(pipe.outputs[s]);
+        } else {
+            new_snap->superblock.l1_shards[s] = Superblock::ShardMeta{0, 0};
+            new_snap->l1_shards[s].reset();
+        }
+    }
+
+    CommitSnapshot(old_snap, new_snap, new_files, replaced_files);
+    TrimHeapAfterFlush();
+    LogDebug(BCLog::COINDB, "Streamed %u changed outputs directly into hashed L1 (gen=%u)",
+             sink.op_count, m_snapshot.Load()->superblock.generation);
+}
+
+void HashedCoinsViewDB::StreamGroupedToL0Locked(
+    const std::shared_ptr<const StoreSnapshot>& old_snap,
+    size_t dirty_count,
+    const uint256& block_hash,
+    const std::function<void(CoinsWriteSink&)>& emit_entries)
+{
+    AssertLockHeld(m_write_mutex);
+
+    const bool consolidate_l0 = (old_snap->l0_runs.size() >= m_options.max_l0_runs);
+
+    auto new_snap = std::make_shared<StoreSnapshot>();
+    new_snap->store = m_store;
+    new_snap->superblock = old_snap->superblock;
+    new_snap->superblock.generation = old_snap->superblock.generation + 1;
+    new_snap->superblock.best_block_hash = block_hash;
+    new_snap->hasher = old_snap->hasher;
+    new_snap->l1_shards = old_snap->l1_shards;
+
+    const uint64_t new_l0_gen = new_snap->superblock.next_file_gen++;
+    MergeParams mp;
+    mp.store = m_store;
+    mp.output_filename = L0Filename(new_l0_gen);
+    mp.target_shard = ALL_SHARDS;
+    mp.generation = new_l0_gen;
+    mp.hasher = old_snap->hasher;
+    mp.obfuscation_key = old_snap->superblock.obfuscation_key;
+    if (consolidate_l0) {
+        mp.inputs = old_snap->l0_runs;
+    }
+    mp.expected_incoming_entries = dirty_count;
+    mp.keep_tombstones = true;
+    mp.build_bloom = true;
+
+    std::string err;
+    auto merger = TableMerger::Create(mp, err);
+    if (!merger) {
+        throw dbwrapper_error(strprintf("Hashed coinsdb L0 merger init failed: %s", err));
+    }
+
+    const size_t est_entries_per_shard = std::max<size_t>(dirty_count / NUM_SHARDS, 64);
+    const size_t reserve_entries = est_entries_per_shard + est_entries_per_shard / 8;
+
+    struct GroupedL0Sink final : CoinsWriteSink {
+        const OutPointHasher& hasher;
+        TableMerger& merger;
+        size_t reserve_entries;
+        uint32_t cur_shard{0};
+        bool started{false};
+        size_t op_count{0};
+        FlatBatch cur_batch;
+
+        GroupedL0Sink(const OutPointHasher& h, TableMerger& m, size_t rev)
+            : hasher{h}, merger{m}, reserve_entries{rev} {}
+
+        void PrepareShard(uint32_t s)
+        {
+            if (!started) {
+                started = true;
+                cur_shard = s;
+                cur_batch.Reserve(reserve_entries, reserve_entries * 68);
+                return;
+            }
+            Assert(s >= cur_shard);
+            if (s == cur_shard) return;
+            if (!cur_batch.Empty()) {
+                std::string feed_err;
+                if (!merger.FeedShard(cur_batch, cur_shard, feed_err)) {
+                    throw dbwrapper_error(strprintf("Hashed coinsdb streaming L0 write failed: %s", feed_err));
+                }
+            }
+            cur_batch = FlatBatch{};
+            cur_shard = s;
+            cur_batch.Reserve(reserve_entries, reserve_entries * 68);
+        }
+
+        void Write(const COutPoint& outpoint, const Coin& coin) override
+        {
+            Assert(!coin.IsSpent());
+            const uint32_t s = OutPointHasher::ShardForOutPoint(outpoint);
+            PrepareShard(s);
+            cur_batch.AddWrite(hasher.Hash(outpoint), outpoint, coin);
+            ++op_count;
+        }
+
+        void Erase(const COutPoint& outpoint) override
+        {
+            const uint32_t s = OutPointHasher::ShardForOutPoint(outpoint);
+            PrepareShard(s);
+            cur_batch.AddErase(hasher.Hash(outpoint), outpoint);
+            ++op_count;
+        }
+    } sink{old_snap->hasher, *merger, reserve_entries};
+
+    emit_entries(sink);
+
+    if (sink.op_count == 0) {
+        merger.reset();
+        CommitEmptyMutationLocked(old_snap, block_hash);
+        return;
+    }
+
+    if (!sink.cur_batch.Empty()) {
+        if (!merger->FeedShard(sink.cur_batch, sink.cur_shard, err)) {
+            throw dbwrapper_error(strprintf("Hashed coinsdb streaming L0 write failed: %s", err));
+        }
+    }
+
+    auto new_l0 = merger->Finish(err);
+    if (!err.empty()) {
+        throw dbwrapper_error(strprintf("Hashed coinsdb streaming L0 finish failed: %s", err));
+    }
+
+    CommitL0FileLocked(old_snap, new_snap, std::move(new_l0), consolidate_l0, sink.op_count);
+}
+
+void HashedCoinsViewDB::BatchWriteEntries(
+    size_t dirty_count,
+    size_t total_count,
+    const uint256& block_hash,
+    const std::function<void(CoinsWriteSink&)>& emit_entries,
+    bool txid_prefix_grouped)
+{
+    assert(!block_hash.IsNull());
+    LOCK(m_write_mutex);
+
+    LOG_TIME_MILLIS_WITH_CATEGORY(strprintf("write coins cache to hashed coinsdb (%d out of %d cached coins)",
+        dirty_count, total_count), BCLog::BENCH);
+
+    const auto old_snap = m_snapshot.Load();
+    const uint64_t merge_threshold = std::max(m_options.min_l1_merge_bytes, old_snap->total_l1_bytes / 4);
+
+    // Fast streaming path for ShardedCoinsView flushes: entries arrive in ascending txid[0] order,
+    // so each of the 32 DB shards (txid[0] >> 3) completes and frees immediately with zero temp spools.
+    if (txid_prefix_grouped && dirty_count > 0) {
+        const uint64_t est_incoming_bytes = uint64_t{dirty_count} * 64;
+        if (old_snap->total_l0_bytes + est_incoming_bytes >= merge_threshold) {
+            StreamGroupedToL1Locked(old_snap, dirty_count, block_hash, emit_entries);
+        } else {
+            StreamGroupedToL0Locked(old_snap, dirty_count, block_hash, emit_entries);
+        }
+        return;
+    }
+
+    // General path for arbitrary-order callers (CCoinsViewCache, unit tests, fuzz tests).
+    struct ShardedCollectSink final : CoinsWriteSink {
+        const OutPointHasher& hasher;
+        std::array<FlatBatch, NUM_SHARDS> sharded;
+        size_t op_count{0};
+
+        explicit ShardedCollectSink(const OutPointHasher& h) : hasher{h} {}
+
+        void Write(const COutPoint& outpoint, const Coin& coin) override
+        {
+            Assert(!coin.IsSpent());
+            const uint32_t s = OutPointHasher::ShardForOutPoint(outpoint);
+            sharded[s].AddWrite(hasher.Hash(outpoint), outpoint, coin);
+            ++op_count;
+        }
+
+        void Erase(const COutPoint& outpoint) override
+        {
+            const uint32_t s = OutPointHasher::ShardForOutPoint(outpoint);
+            sharded[s].AddErase(hasher.Hash(outpoint), outpoint);
+            ++op_count;
+        }
+    } sink{old_snap->hasher};
+
+    emit_entries(sink);
+
+    if (sink.op_count == 0) {
+        CommitEmptyMutationLocked(old_snap, block_hash);
+        return;
+    }
+
+    uint64_t incoming_bytes{0};
+    for (const auto& b : sink.sharded) {
+        incoming_bytes += b.ByteSize();
+    }
+
+    if (old_snap->total_l0_bytes + incoming_bytes >= merge_threshold) {
+        MergeIntoL1Locked(old_snap, block_hash, &sink.sharded);
+        LogDebug(BCLog::COINDB, "Committed %u changed outputs directly to hashed L1 (gen=%u)",
+                 sink.op_count, m_snapshot.Load()->superblock.generation);
+        return;
+    }
+
+    const bool consolidate_l0 = (old_snap->l0_runs.size() >= m_options.max_l0_runs);
+
+    auto new_snap = std::make_shared<StoreSnapshot>();
+    new_snap->store = m_store;
+    new_snap->superblock = old_snap->superblock;
+    new_snap->superblock.generation = old_snap->superblock.generation + 1;
+    new_snap->superblock.best_block_hash = block_hash;
+    new_snap->hasher = old_snap->hasher;
+    new_snap->l1_shards = old_snap->l1_shards;
+
+    const uint64_t new_l0_gen = new_snap->superblock.next_file_gen++;
+    MergeParams mp;
+    mp.store = m_store;
+    mp.output_filename = L0Filename(new_l0_gen);
+    mp.target_shard = ALL_SHARDS;
+    mp.generation = new_l0_gen;
+    mp.hasher = old_snap->hasher;
+    mp.obfuscation_key = old_snap->superblock.obfuscation_key;
+    if (consolidate_l0) {
+        mp.inputs = old_snap->l0_runs;
+    }
+    mp.expected_incoming_entries = sink.op_count;
+    mp.keep_tombstones = true;
+    mp.build_bloom = true;
+
+    std::string err;
+    auto merger = TableMerger::Create(mp, err);
+    if (!merger) {
+        throw dbwrapper_error(strprintf("Hashed coinsdb L0 merger init failed: %s", err));
+    }
+    for (uint32_t s = 0; s < NUM_SHARDS; ++s) {
+        if (!sink.sharded[s].Empty()) {
+            if (!merger->FeedShard(sink.sharded[s], s, err)) {
+                throw dbwrapper_error(strprintf("Hashed coinsdb L0 write failed: %s", err));
+            }
+        }
+    }
+    auto new_l0 = merger->Finish(err);
+    if (!err.empty()) {
+        throw dbwrapper_error(strprintf("Hashed coinsdb L0 write failed: %s", err));
+    }
+
+    CommitL0FileLocked(old_snap, new_snap, std::move(new_l0), consolidate_l0, sink.op_count);
 }
 
 void HashedCoinsViewDB::BatchWrite(CoinsViewCacheCursor& cursor, const uint256& block_hash)
@@ -1165,7 +1383,7 @@ void HashedCoinsViewDB::BatchWrite(CoinsViewCacheCursor& cursor, const uint256& 
             }
             it = cursor.NextAndMaybeErase(*it);
         }
-    });
+    }, /*txid_prefix_grouped=*/false);
 }
 
 void HashedCoinsViewDB::CompactFull()
@@ -1177,8 +1395,7 @@ void HashedCoinsViewDB::CompactFull()
     LOG_TIME_MILLIS_WITH_CATEGORY(strprintf("compact hashed coinsdb (%u L0 runs, %.2f MiB)",
         old_snap->l0_runs.size(), old_snap->total_l0_bytes / double{1_MiB}), BCLog::BENCH);
 
-    MergeIntoL1Locked(old_snap, old_snap->superblock.best_block_hash,
-                      /*in_ram_sharded=*/nullptr, /*spool_files=*/nullptr, /*spool_sizes=*/nullptr);
+    MergeIntoL1Locked(old_snap, old_snap->superblock.best_block_hash, /*in_ram_sharded=*/nullptr);
 }
 
 bool HashedCoinsViewDB::ExistsAt(const fs::path& dir)
