@@ -174,7 +174,12 @@ static void ReleaseBlock(void* arg, void* h) {
 // into an iterator over the contents of the corresponding block.
 Iterator* Table::BlockReader(void* arg, const ReadOptions& options,
                              const Slice& index_value) {
-  Table* table = reinterpret_cast<Table*>(arg);
+  return BlockReader(reinterpret_cast<Table*>(arg), options, index_value,
+                     /*prefetch_block=*/false);
+}
+
+Iterator* Table::BlockReader(Table* table, const ReadOptions& options,
+                             const Slice& index_value, bool prefetch_block) {
   Cache* block_cache = table->rep_->options.block_cache;
   Block* block = nullptr;
   Cache::Handle* cache_handle = nullptr;
@@ -187,28 +192,32 @@ Iterator* Table::BlockReader(void* arg, const ReadOptions& options,
 
   if (s.ok()) {
     BlockContents contents;
+    char cache_key_buffer[16];
+    Slice cache_key;
     if (block_cache != nullptr) {
-      char cache_key_buffer[16];
       EncodeFixed64(cache_key_buffer, table->rep_->cache_id);
       EncodeFixed64(cache_key_buffer + 8, handle.offset());
-      Slice key(cache_key_buffer, sizeof(cache_key_buffer));
-      cache_handle = block_cache->Lookup(key);
+      cache_key = Slice(cache_key_buffer, sizeof(cache_key_buffer));
+      cache_handle = block_cache->Lookup(cache_key);
       if (cache_handle != nullptr) {
         block = reinterpret_cast<Block*>(block_cache->Value(cache_handle));
-      } else {
-        s = ReadBlock(table->rep_->file, options, handle, &contents);
-        if (s.ok()) {
-          block = new Block(contents);
-          if (contents.cachable && options.fill_cache) {
-            cache_handle = block_cache->Insert(key, block, block->size(),
-                                               &DeleteCachedBlock);
-          }
-        }
       }
-    } else {
+    }
+    if (block == nullptr) {
+      if (prefetch_block &&
+          handle.size() <=
+              std::numeric_limits<size_t>::max() - kBlockTrailerSize) {
+        table->rep_->file->Prefetch(
+            handle.offset(),
+            static_cast<size_t>(handle.size() + kBlockTrailerSize));
+      }
       s = ReadBlock(table->rep_->file, options, handle, &contents);
       if (s.ok()) {
         block = new Block(contents);
+        if (block_cache != nullptr && contents.cachable && options.fill_cache) {
+          cache_handle = block_cache->Insert(cache_key, block, block->size(),
+                                             &DeleteCachedBlock);
+        }
       }
     }
   }
@@ -247,7 +256,8 @@ Status Table::InternalGet(const ReadOptions& options, const Slice& k, void* arg,
         !filter->KeyMayMatch(handle.offset(), k)) {
       // Not found
     } else {
-      Iterator* block_iter = BlockReader(this, options, iiter->value());
+      Iterator* block_iter =
+          BlockReader(this, options, iiter->value(), /*prefetch_block=*/true);
       block_iter->Seek(k);
       if (block_iter->Valid()) {
         (*handle_result)(arg, block_iter->key(), block_iter->value());

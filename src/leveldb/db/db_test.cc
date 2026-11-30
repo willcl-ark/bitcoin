@@ -119,6 +119,7 @@ class SpecialEnv : public EnvWrapper {
 
   bool count_random_reads_;
   AtomicCounter random_read_counter_;
+  AtomicCounter random_prefetch_counter_;
 
   explicit SpecialEnv(Env* base)
       : EnvWrapper(base),
@@ -208,22 +209,31 @@ class SpecialEnv : public EnvWrapper {
      private:
       RandomAccessFile* target_;
       AtomicCounter* counter_;
+      AtomicCounter* prefetch_counter_;
 
      public:
-      CountingFile(RandomAccessFile* target, AtomicCounter* counter)
-          : target_(target), counter_(counter) {}
+      CountingFile(RandomAccessFile* target, AtomicCounter* counter,
+                   AtomicCounter* prefetch_counter)
+          : target_(target),
+            counter_(counter),
+            prefetch_counter_(prefetch_counter) {}
       ~CountingFile() override { delete target_; }
       Status Read(uint64_t offset, size_t n, Slice* result,
                   char* scratch) const override {
         counter_->Increment();
         return target_->Read(offset, n, result, scratch);
       }
+      void Prefetch(uint64_t offset, size_t n) const override {
+        prefetch_counter_->Increment();
+        target_->Prefetch(offset, n);
+      }
       std::string GetName() const override { return ""; }
     };
 
     Status s = target()->NewRandomAccessFile(f, r);
     if (s.ok() && count_random_reads_) {
-      *r = new CountingFile(*r, &random_read_counter_);
+      *r = new CountingFile(*r, &random_read_counter_,
+                            &random_prefetch_counter_);
     }
     return s;
   }
@@ -1871,6 +1881,50 @@ TEST(DBTest, FilesDeletedAfterCompaction) {
     Compact("a", "z");
   }
   ASSERT_EQ(CountFiles(), num_files);
+}
+
+TEST(DBTest, PointLookupPrefetchesBlock) {
+  env_->count_random_reads_ = true;
+  Options options = CurrentOptions();
+  options.env = env_;
+  options.block_cache = NewLRUCache(8 * 1024 * 1024);
+  options.block_size = 4096;
+  options.compression = kNoCompression;
+  Reopen(&options);
+
+  for (int i = 0; i < 40; i++) {
+    ASSERT_OK(Put(Key(i), std::string(512, static_cast<char>('a' + (i % 26)))));
+  }
+  Compact("a", "z");
+
+  // Warm up TableCache so Table::Open's metadata prefetches are excluded.
+  // Key(39) sits in the last data block, leaving Key(0)'s first block uncached.
+  ASSERT_EQ(std::string(512, static_cast<char>('a' + (39 % 26))),
+            Get(Key(39)));
+
+  env_->random_prefetch_counter_.Reset();
+  env_->random_read_counter_.Reset();
+
+  ASSERT_EQ(std::string(512, 'a'), Get(Key(0)));
+  ASSERT_EQ(1, env_->random_prefetch_counter_.Read());
+  ASSERT_EQ(1, env_->random_read_counter_.Read());
+
+  // A single-seek iterator point lookup does not trigger single-block
+  // prefetching or sequential scan readahead.
+  env_->random_prefetch_counter_.Reset();
+  env_->random_read_counter_.Reset();
+  std::unique_ptr<Iterator> iter{db_->NewIterator(ReadOptions())};
+  iter->Seek(Key(15));
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ(std::string(512, static_cast<char>('a' + (15 % 26))),
+            iter->value().ToString());
+  ASSERT_EQ(0, env_->random_prefetch_counter_.Read());
+  ASSERT_EQ(1, env_->random_read_counter_.Read());
+  iter.reset();
+
+  env_->count_random_reads_ = false;
+  Close();
+  delete options.block_cache;
 }
 
 TEST(DBTest, BloomFilter) {

@@ -63,6 +63,8 @@ class LEVELDB_EXPORT Table {
   struct Rep;
 
   static Iterator* BlockReader(void*, const ReadOptions&, const Slice&);
+  static Iterator* BlockReader(Table*, const ReadOptions&, const Slice&,
+                               bool prefetch_block);
 
   explicit Table(Rep* rep) : rep_(rep) {}
 
