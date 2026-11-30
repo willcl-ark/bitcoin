@@ -226,7 +226,18 @@ class PosixMmapReadableFile final : public RandomAccessFile {
       : mmap_base_(mmap_base),
         length_(length),
         mmap_limiter_(mmap_limiter),
-        filename_(std::move(filename)) {}
+        filename_(std::move(filename)) {
+#if defined(__linux__) || defined(__APPLE__)
+    // Most table reads are point lookups, for which kernel readahead on page
+    // faults only wastes I/O and page cache. Table iterators call Prefetch()
+    // when they detect sequential access, and compactions read through a
+    // SequentialFile. RocksDB similarly advises random access on open (see
+    // DBOptions::advise_random_on_open).
+    if (length_ > 0) {
+      static_cast<void>(::posix_madvise(mmap_base_, length_, POSIX_MADV_RANDOM));
+    }
+#endif
+  }
 
   ~PosixMmapReadableFile() override {
     ::munmap(static_cast<void*>(mmap_base_), length_);
@@ -259,6 +270,8 @@ class PosixMmapReadableFile final : public RandomAccessFile {
     static_cast<void>(
         ::posix_madvise(mmap_base_ + start, end - start, POSIX_MADV_WILLNEED));
   }
+
+  bool AdvisesRandomAccess() const override { return true; }
 #endif
 
   virtual std::string GetName() const override { return filename_; }
