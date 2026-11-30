@@ -120,6 +120,10 @@ class SpecialEnv : public EnvWrapper {
   bool count_random_reads_;
   AtomicCounter random_read_counter_;
   AtomicCounter random_prefetch_counter_;
+  AtomicCounter sequential_table_opens_;
+  AtomicCounter sequential_table_reads_;
+  std::atomic<bool> fail_sequential_table_opens_;
+  std::atomic<int> force_advise_random_access_;
 
   explicit SpecialEnv(Env* base)
       : EnvWrapper(base),
@@ -129,7 +133,9 @@ class SpecialEnv : public EnvWrapper {
         non_writable_(false),
         manifest_sync_error_(false),
         manifest_write_error_(false),
-        count_random_reads_(false) {}
+        count_random_reads_(false),
+        fail_sequential_table_opens_(false),
+        force_advise_random_access_(-1) {}
 
   Status NewWritableFile(const std::string& f, WritableFile** r) {
     class DataFile : public WritableFile {
@@ -204,19 +210,55 @@ class SpecialEnv : public EnvWrapper {
     return s;
   }
 
+  Status NewSequentialFile(const std::string& f, SequentialFile** r) {
+    class CountingSequentialFile final : public SequentialFile {
+     public:
+      CountingSequentialFile(SequentialFile* target, AtomicCounter* counter)
+          : target_(target), counter_(counter) {}
+      ~CountingSequentialFile() override { delete target_; }
+      Status Read(size_t n, Slice* result, char* scratch) override {
+        counter_->Increment();
+        return target_->Read(n, result, scratch);
+      }
+      Status Skip(uint64_t n) override { return target_->Skip(n); }
+      std::string GetName() const override { return target_->GetName(); }
+
+     private:
+      SequentialFile* const target_;
+      AtomicCounter* const counter_;
+    };
+
+    const bool is_table = (strstr(f.c_str(), ".ldb") != nullptr ||
+                           strstr(f.c_str(), ".sst") != nullptr);
+    if (is_table) {
+      sequential_table_opens_.Increment();
+      if (fail_sequential_table_opens_.load(std::memory_order_acquire)) {
+        return Status::IOError("simulated sequential open error");
+      }
+    }
+    Status s = target()->NewSequentialFile(f, r);
+    if (s.ok() && is_table) {
+      *r = new CountingSequentialFile(*r, &sequential_table_reads_);
+    }
+    return s;
+  }
+
   Status NewRandomAccessFile(const std::string& f, RandomAccessFile** r) {
     class CountingFile : public RandomAccessFile {
      private:
       RandomAccessFile* target_;
       AtomicCounter* counter_;
       AtomicCounter* prefetch_counter_;
+      const std::atomic<int>* force_advise_random_access_;
 
      public:
       CountingFile(RandomAccessFile* target, AtomicCounter* counter,
-                   AtomicCounter* prefetch_counter)
+                   AtomicCounter* prefetch_counter,
+                   const std::atomic<int>* force_advise_random_access)
           : target_(target),
             counter_(counter),
-            prefetch_counter_(prefetch_counter) {}
+            prefetch_counter_(prefetch_counter),
+            force_advise_random_access_(force_advise_random_access) {}
       ~CountingFile() override { delete target_; }
       Status Read(uint64_t offset, size_t n, Slice* result,
                   char* scratch) const override {
@@ -227,13 +269,23 @@ class SpecialEnv : public EnvWrapper {
         prefetch_counter_->Increment();
         target_->Prefetch(offset, n);
       }
+      bool AdvisesRandomAccess() const override {
+        const int forced =
+            force_advise_random_access_->load(std::memory_order_acquire);
+        if (forced != -1) {
+          return forced != 0;
+        }
+        return target_->AdvisesRandomAccess();
+      }
       std::string GetName() const override { return ""; }
     };
 
     Status s = target()->NewRandomAccessFile(f, r);
-    if (s.ok() && count_random_reads_) {
-      *r = new CountingFile(*r, &random_read_counter_,
-                            &random_prefetch_counter_);
+    if (s.ok() &&
+        (count_random_reads_ ||
+         force_advise_random_access_.load(std::memory_order_acquire) != -1)) {
+      *r = new CountingFile(*r, &random_read_counter_, &random_prefetch_counter_,
+                            &force_advise_random_access_);
     }
     return s;
   }
@@ -1925,6 +1977,78 @@ TEST(DBTest, PointLookupPrefetchesBlock) {
   env_->count_random_reads_ = false;
   Close();
   delete options.block_cache;
+}
+
+TEST(DBTest, CompactionReadsTablesSequentially) {
+  Options options = CurrentOptions();
+  options.env = env_;
+  options.compression = kNoCompression;
+  Reopen(&options);
+
+  // Without random-access advice, compaction reuses the cached file directly.
+  env_->force_advise_random_access_.store(0, std::memory_order_release);
+  ASSERT_OK(Put("a", std::string(4096, '1')));
+  ASSERT_OK(Put("z", std::string(4096, '1')));
+  dbfull()->TEST_CompactMemTable();
+  ASSERT_OK(Put("a", std::string(4096, '2')));
+  ASSERT_OK(Put("z", std::string(4096, '2')));
+  dbfull()->TEST_CompactMemTable();
+  ASSERT_GE(TotalTableFiles(), 2);
+
+  env_->sequential_table_opens_.Reset();
+  env_->sequential_table_reads_.Reset();
+  Compact("a", "z");
+  ASSERT_EQ(0, env_->sequential_table_opens_.Read());
+  ASSERT_EQ(0, env_->sequential_table_reads_.Read());
+  ASSERT_EQ(1, TotalTableFiles());
+
+  // With random-access advice, normal scans use the cached table while
+  // compaction reads input tables through a dedicated SequentialFile.
+  env_->force_advise_random_access_.store(1, std::memory_order_release);
+  ASSERT_OK(Put("b", std::string(4096, '3')));
+  ASSERT_OK(Put("y", std::string(4096, '3')));
+  dbfull()->TEST_CompactMemTable();
+  ASSERT_OK(Put("b", std::string(4096, '4')));
+  ASSERT_OK(Put("y", std::string(4096, '4')));
+  dbfull()->TEST_CompactMemTable();
+  ASSERT_GE(TotalTableFiles(), 3);
+
+  env_->sequential_table_opens_.Reset();
+  env_->sequential_table_reads_.Reset();
+  std::unique_ptr<Iterator> iter{db_->NewIterator(ReadOptions())};
+  for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+  }
+  ASSERT_OK(iter->status());
+  iter.reset();
+  ASSERT_EQ(0, env_->sequential_table_opens_.Read());
+  ASSERT_EQ(0, env_->sequential_table_reads_.Read());
+
+  Compact("a", "z");
+  ASSERT_GE(env_->sequential_table_opens_.Read(), 2);
+  ASSERT_GE(env_->sequential_table_reads_.Read(), 4);
+  ASSERT_EQ(1, TotalTableFiles());
+  ASSERT_EQ(std::string(4096, '2'), Get("a"));
+  ASSERT_EQ(std::string(4096, '4'), Get("b"));
+  ASSERT_EQ(std::string(4096, '4'), Get("y"));
+  ASSERT_EQ(std::string(4096, '2'), Get("z"));
+
+  // Failure to open a SequentialFile falls back to the cached RandomAccessFile.
+  ASSERT_OK(Put("a", "v3"));
+  ASSERT_OK(Put("z", "v3"));
+  dbfull()->TEST_CompactMemTable();
+  ASSERT_GE(TotalTableFiles(), 2);
+
+  env_->sequential_table_opens_.Reset();
+  env_->sequential_table_reads_.Reset();
+  env_->fail_sequential_table_opens_.store(true, std::memory_order_release);
+  Compact("a", "z");
+  env_->fail_sequential_table_opens_.store(false, std::memory_order_release);
+  env_->force_advise_random_access_.store(-1, std::memory_order_release);
+  ASSERT_GE(env_->sequential_table_opens_.Read(), 2);
+  ASSERT_EQ(0, env_->sequential_table_reads_.Read());
+  ASSERT_EQ(1, TotalTableFiles());
+  ASSERT_EQ("v3", Get("a"));
+  ASSERT_EQ("v3", Get("z"));
 }
 
 TEST(DBTest, BloomFilter) {

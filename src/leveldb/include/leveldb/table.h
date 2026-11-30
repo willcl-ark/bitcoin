@@ -64,12 +64,14 @@ class LEVELDB_EXPORT Table {
   struct Rep;
 
   static Iterator* BlockReader(Table*, const ReadOptions&, const Slice&,
-                               IteratorState* = nullptr);
+                               RandomAccessFile*, IteratorState* = nullptr);
   static Iterator* PrefetchingBlockReader(void*, const ReadOptions&,
                                           const Slice&);
   static void DeleteIteratorState(void*, void*);
 
   explicit Table(Rep* rep) : rep_(rep) {}
+
+  Iterator* NewIterator(const ReadOptions&, RandomAccessFile* data_file) const;
 
   // Calls (*handle_result)(arg, ...) with the entry found after a call
   // to Seek(key).  May not make such a call if filter policy says

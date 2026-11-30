@@ -251,6 +251,10 @@ class LEVELDB_EXPORT RandomAccessFile {
   // Safe for concurrent use by multiple threads.
   virtual void Prefetch(uint64_t /*offset*/, size_t /*n*/) const {}
 
+  // Reports whether this file advises random access (disabling kernel
+  // readahead), so sequential scans may choose a dedicated SequentialFile.
+  virtual bool AdvisesRandomAccess() const { return false; }
+
   // Get a name for the file, only for error reporting
   virtual std::string GetName() const = 0;
 };

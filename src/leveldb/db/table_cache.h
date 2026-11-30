@@ -35,6 +35,13 @@ class TableCache {
   Iterator* NewIterator(const ReadOptions& options, uint64_t file_number,
                         uint64_t file_size, Table** tableptr = nullptr);
 
+  // Like NewIterator(), for an iterator that reads the file once from start
+  // to end, such as a compaction input. Data blocks are read through a
+  // separate SequentialFile, so the Env's own sequential readahead applies
+  // instead of the random-access advice used for point lookups.
+  Iterator* NewSequentialIterator(const ReadOptions& options,
+                                  uint64_t file_number, uint64_t file_size);
+
   // If a seek to internal key "k" in specified file finds an entry,
   // call (*handle_result)(arg, found_key, found_value).
   Status Get(const ReadOptions& options, uint64_t file_number,

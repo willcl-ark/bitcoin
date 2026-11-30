@@ -292,6 +292,7 @@ class BlockPrefetcher {
 
 struct Table::IteratorState {
   Table* table;
+  RandomAccessFile* file;
   BlockPrefetcher prefetcher;
 };
 
@@ -302,7 +303,8 @@ void Table::DeleteIteratorState(void* arg, void*) {
 // Convert an index iterator value (i.e., an encoded BlockHandle)
 // into an iterator over the contents of the corresponding block.
 Iterator* Table::BlockReader(Table* table, const ReadOptions& options,
-                             const Slice& index_value, IteratorState* state) {
+                             const Slice& index_value, RandomAccessFile* file,
+                             IteratorState* state) {
   Cache* block_cache = table->rep_->options.block_cache;
   Block* block = nullptr;
   Cache::Handle* cache_handle = nullptr;
@@ -328,14 +330,14 @@ Iterator* Table::BlockReader(Table* table, const ReadOptions& options,
     }
     if (block == nullptr) {
       if (state != nullptr) {
-        state->prefetcher.PrefetchIfNeeded(*table->rep_->file, handle);
+        state->prefetcher.PrefetchIfNeeded(*file, handle);
       } else if (handle.size() <=
                  std::numeric_limits<size_t>::max() - kBlockTrailerSize) {
-        table->rep_->file->Prefetch(
+        file->Prefetch(
             handle.offset(),
             static_cast<size_t>(handle.size() + kBlockTrailerSize));
       }
-      s = ReadBlock(table->rep_->file, options, handle, &contents);
+      s = ReadBlock(file, options, handle, &contents);
       if (s.ok()) {
         block = new Block(contents);
         if (block_cache != nullptr && contents.cachable && options.fill_cache) {
@@ -363,11 +365,17 @@ Iterator* Table::BlockReader(Table* table, const ReadOptions& options,
 Iterator* Table::PrefetchingBlockReader(void* arg, const ReadOptions& options,
                                         const Slice& index_value) {
   IteratorState* state = reinterpret_cast<IteratorState*>(arg);
-  return BlockReader(state->table, options, index_value, state);
+  return BlockReader(state->table, options, index_value, state->file, state);
 }
 
 Iterator* Table::NewIterator(const ReadOptions& options) const {
-  IteratorState* state = new IteratorState{const_cast<Table*>(this), {}};
+  return NewIterator(options, rep_->file);
+}
+
+Iterator* Table::NewIterator(const ReadOptions& options,
+                             RandomAccessFile* data_file) const {
+  IteratorState* state =
+      new IteratorState{const_cast<Table*>(this), data_file, {}};
   Iterator* iter = NewTwoLevelIterator(
       rep_->index_block->NewIterator(rep_->options.comparator),
       &Table::PrefetchingBlockReader, state, options);
@@ -389,7 +397,8 @@ Status Table::InternalGet(const ReadOptions& options, const Slice& k, void* arg,
         !filter->KeyMayMatch(handle.offset(), k)) {
       // Not found
     } else {
-      Iterator* block_iter = BlockReader(this, options, iiter->value());
+      Iterator* block_iter =
+          BlockReader(this, options, iiter->value(), rep_->file);
       block_iter->Seek(k);
       if (block_iter->Valid()) {
         (*handle_result)(arg, block_iter->key(), block_iter->value());
