@@ -96,7 +96,6 @@ The following can be set when running make: `make FOO=bar`
 - `NO_BOOST`: Don't download/build/cache Boost
 - `NO_QT`: Don't download/build/cache Qt and its dependencies
 - `NO_QR`: Don't download/build/cache packages needed for enabling qrencode
-- `NO_ZMQ`: Don't download/build/cache packages needed for enabling ZeroMQ
 - `NO_WALLET`: Don't download/build/cache libs needed to enable the wallet (SQLite)
 - `NO_USDT`: Don't download/build/cache packages needed for enabling USDT tracepoints
 - `NO_IPC`: Don't build Cap’n Proto and libmultiprocess packages. Default on Windows.

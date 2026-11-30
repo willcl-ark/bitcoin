@@ -19,8 +19,6 @@ endif
 
 sqlite_packages=sqlite
 
-zmq_packages=zeromq
-
 ipc_packages = capnp
 multiprocess_native_packages = native_libmultiprocess native_capnp
 

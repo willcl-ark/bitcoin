@@ -8,8 +8,7 @@
   "default-features": [
     "qt",
     "tests",
-    "wallet",
-    "zeromq"
+    "wallet"
   ],
   "features": {
     "qt": {
@@ -43,12 +42,6 @@
           "name": "sqlite3",
           "default-features": false
         }
-      ]
-    },
-    "zeromq": {
-      "description": "Enable ZMQ notifications",
-      "dependencies": [
-        "zeromq"
       ]
     }
   }
