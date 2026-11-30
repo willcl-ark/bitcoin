@@ -170,16 +170,139 @@ static void ReleaseBlock(void* arg, void* h) {
   cache->Release(handle);
 }
 
-// Convert an index iterator value (i.e., an encoded BlockHandle)
-// into an iterator over the contents of the corresponding block.
-Iterator* Table::BlockReader(void* arg, const ReadOptions& options,
-                             const Slice& index_value) {
-  return BlockReader(reinterpret_cast<Table*>(arg), options, index_value,
-                     /*prefetch_block=*/false);
+namespace {
+
+// Asks the file to read ahead once a table iterator reads data blocks
+// sequentially in either direction, starting with a small window and doubling
+// it up to a limit. The next window is requested when the reader reaches the
+// halfway point of the current one, so reads do not wait for each window in
+// turn. This lets the file advise random access for point lookups without
+// slowing down forward or reverse scans.
+//
+// Ported from RocksDB's implicit auto-readahead for user scans (see
+// BlockPrefetcher::PrefetchIfNeeded in table/block_based/block_prefetcher.cc,
+// and facebook/rocksdb#5431, commit 24b118ad986e). The trigger and window
+// sizes are RocksDB's BlockBasedTableOptions defaults.
+class BlockPrefetcher {
+ public:
+  void PrefetchIfNeeded(const RandomAccessFile& file,
+                        const BlockHandle& handle) {
+    if (handle.size() >
+        std::numeric_limits<uint64_t>::max() - kBlockTrailerSize) {
+      return;
+    }
+    const uint64_t offset = handle.offset();
+    const uint64_t len = handle.size() + kBlockTrailerSize;
+    if (offset > std::numeric_limits<uint64_t>::max() - len) {
+      return;
+    }
+    const uint64_t end = offset + len;
+
+    bool sequential = false;
+    if (num_file_reads_ == 0) {
+      sequential = true;
+    } else if (num_file_reads_ == 1) {
+      if (offset == prev_end_) {
+        direction_ = Direction::kForward;
+        sequential = true;
+      } else if (end == prev_offset_) {
+        direction_ = Direction::kReverse;
+        sequential = true;
+      }
+    } else {
+      sequential = (direction_ == Direction::kForward)
+                       ? (offset == prev_end_)
+                       : (end == prev_offset_);
+    }
+
+    prev_offset_ = offset;
+    prev_end_ = end;
+
+    if (!sequential) {
+      num_file_reads_ = 1;
+      has_window_ = false;
+      readahead_size_ = kInitialReadaheadSize;
+      readahead_limit_ = 0;
+      next_prefetch_offset_ = 0;
+      return;
+    }
+    if (++num_file_reads_ <= kNumFileReadsForReadahead) {
+      return;
+    }
+
+    uint64_t start = 0;
+    uint64_t prefetch_len = 0;
+    if (direction_ == Direction::kForward) {
+      if (has_window_ && end < next_prefetch_offset_) {
+        return;
+      }
+      start = has_window_ ? std::max(offset, readahead_limit_) : offset;
+      const uint64_t base = has_window_ ? std::max(end, readahead_limit_) : end;
+      if (base > std::numeric_limits<uint64_t>::max() - readahead_size_) {
+        return;
+      }
+      readahead_limit_ = base + readahead_size_;
+      next_prefetch_offset_ = base + readahead_size_ / 2;
+      prefetch_len = readahead_limit_ - start;
+    } else {
+      if (has_window_ && offset > next_prefetch_offset_) {
+        return;
+      }
+      const uint64_t upper =
+          has_window_ ? std::min(end, readahead_limit_) : end;
+      const uint64_t base =
+          has_window_ ? std::min(offset, readahead_limit_) : offset;
+      const uint64_t step = std::min(base, readahead_size_);
+      start = base - step;
+      if (start >= upper) {
+        return;
+      }
+      readahead_limit_ = start;
+      next_prefetch_offset_ = base - step / 2;
+      prefetch_len = upper - start;
+    }
+
+    has_window_ = true;
+    file.Prefetch(start, static_cast<size_t>(std::min<uint64_t>(
+                             prefetch_len, std::numeric_limits<size_t>::max())));
+    readahead_size_ = std::min(kMaxReadaheadSize, readahead_size_ * 2);
+  }
+
+ private:
+  enum class Direction {
+    kForward,
+    kReverse,
+  };
+
+  static constexpr uint64_t kNumFileReadsForReadahead = 2;
+  static constexpr uint64_t kInitialReadaheadSize = 8 * 1024;
+  static constexpr uint64_t kMaxReadaheadSize = 256 * 1024;
+
+  Direction direction_ = Direction::kForward;
+  bool has_window_ = false;
+  uint64_t num_file_reads_ = 0;
+  uint64_t prev_offset_ = 0;
+  uint64_t prev_end_ = 0;
+  uint64_t readahead_size_ = kInitialReadaheadSize;
+  uint64_t readahead_limit_ = 0;
+  uint64_t next_prefetch_offset_ = 0;
+};
+
+}  // namespace
+
+struct Table::IteratorState {
+  Table* table;
+  BlockPrefetcher prefetcher;
+};
+
+void Table::DeleteIteratorState(void* arg, void*) {
+  delete reinterpret_cast<IteratorState*>(arg);
 }
 
+// Convert an index iterator value (i.e., an encoded BlockHandle)
+// into an iterator over the contents of the corresponding block.
 Iterator* Table::BlockReader(Table* table, const ReadOptions& options,
-                             const Slice& index_value, bool prefetch_block) {
+                             const Slice& index_value, IteratorState* state) {
   Cache* block_cache = table->rep_->options.block_cache;
   Block* block = nullptr;
   Cache::Handle* cache_handle = nullptr;
@@ -204,9 +327,10 @@ Iterator* Table::BlockReader(Table* table, const ReadOptions& options,
       }
     }
     if (block == nullptr) {
-      if (prefetch_block &&
-          handle.size() <=
-              std::numeric_limits<size_t>::max() - kBlockTrailerSize) {
+      if (state != nullptr) {
+        state->prefetcher.PrefetchIfNeeded(*table->rep_->file, handle);
+      } else if (handle.size() <=
+                 std::numeric_limits<size_t>::max() - kBlockTrailerSize) {
         table->rep_->file->Prefetch(
             handle.offset(),
             static_cast<size_t>(handle.size() + kBlockTrailerSize));
@@ -236,10 +360,19 @@ Iterator* Table::BlockReader(Table* table, const ReadOptions& options,
   return iter;
 }
 
+Iterator* Table::PrefetchingBlockReader(void* arg, const ReadOptions& options,
+                                        const Slice& index_value) {
+  IteratorState* state = reinterpret_cast<IteratorState*>(arg);
+  return BlockReader(state->table, options, index_value, state);
+}
+
 Iterator* Table::NewIterator(const ReadOptions& options) const {
-  return NewTwoLevelIterator(
+  IteratorState* state = new IteratorState{const_cast<Table*>(this), {}};
+  Iterator* iter = NewTwoLevelIterator(
       rep_->index_block->NewIterator(rep_->options.comparator),
-      &Table::BlockReader, const_cast<Table*>(this), options);
+      &Table::PrefetchingBlockReader, state, options);
+  iter->RegisterCleanup(&DeleteIteratorState, state, nullptr);
+  return iter;
 }
 
 Status Table::InternalGet(const ReadOptions& options, const Slice& k, void* arg,
@@ -256,8 +389,7 @@ Status Table::InternalGet(const ReadOptions& options, const Slice& k, void* arg,
         !filter->KeyMayMatch(handle.offset(), k)) {
       // Not found
     } else {
-      Iterator* block_iter =
-          BlockReader(this, options, iiter->value(), /*prefetch_block=*/true);
+      Iterator* block_iter = BlockReader(this, options, iiter->value());
       block_iter->Seek(k);
       if (block_iter->Valid()) {
         (*handle_result)(arg, block_iter->key(), block_iter->value());

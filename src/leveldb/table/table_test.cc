@@ -4,6 +4,7 @@
 
 #include "leveldb/table.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <map>
 #include <memory>
@@ -14,6 +15,7 @@
 #include "db/dbformat.h"
 #include "db/memtable.h"
 #include "db/write_batch_internal.h"
+#include "leveldb/cache.h"
 #include "leveldb/db.h"
 #include "leveldb/env.h"
 #include "leveldb/filter_policy.h"
@@ -843,6 +845,7 @@ class PrefetchRecordingSource : public StringSource {
 
   Status Read(uint64_t offset, size_t n, Slice* result,
               char* scratch) const override {
+    read_start = offset;
     read_end = offset + n;
     reads.emplace_back(offset, n);
     return StringSource::Read(offset, n, result, scratch);
@@ -850,12 +853,15 @@ class PrefetchRecordingSource : public StringSource {
 
   void Prefetch(uint64_t offset, size_t n) const override {
     prefetches.emplace_back(offset, n);
+    read_start_at_prefetch.push_back(read_start);
     read_end_at_prefetch.push_back(read_end);
   }
 
+  mutable uint64_t read_start = 0;
   mutable uint64_t read_end = 0;
   mutable std::vector<std::pair<uint64_t, size_t>> reads;
   mutable std::vector<std::pair<uint64_t, size_t>> prefetches;
+  mutable std::vector<uint64_t> read_start_at_prefetch;
   mutable std::vector<uint64_t> read_end_at_prefetch;
 };
 
@@ -904,6 +910,193 @@ TEST(TableTest, OpenPrefetchesMetadataAndFilter) {
     }
     ASSERT_TRUE(covered);
   }
+}
+
+class TablePrefetchTest {
+ public:
+  static constexpr int kNumKeys = 1000;
+
+  TablePrefetchTest() {
+    Options options;
+    options.block_size = 1024;
+    options.compression = kNoCompression;
+
+    StringSink sink;
+    TableBuilder builder(options, &sink);
+    for (int i = 0; i < kNumKeys; i++) {
+      builder.Add(Key(i), std::string(1024, 'x'));
+    }
+    ASSERT_OK(builder.Finish());
+    source_ = new PrefetchRecordingSource(sink.contents());
+    ASSERT_OK(Table::Open(options, source_, source_->Size(), &table_));
+    // Ignore the metadata prefetches made while opening the table.
+    source_->prefetches.clear();
+    source_->read_start_at_prefetch.clear();
+    source_->read_end_at_prefetch.clear();
+  }
+
+  ~TablePrefetchTest() {
+    delete table_;
+    delete source_;
+  }
+
+  static std::string Key(int i) {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%06d", i);
+    return buf;
+  }
+
+  PrefetchRecordingSource* source_;
+  Table* table_;
+};
+
+TEST(TablePrefetchTest, ScanPrefetchesAheadWithGrowingWindow) {
+  std::unique_ptr<Iterator> iter{table_->NewIterator(ReadOptions())};
+  int count = 0;
+  for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+    count++;
+  }
+  ASSERT_OK(iter->status());
+  ASSERT_EQ(kNumKeys, count);
+
+  const auto& prefetches = source_->prefetches;
+  ASSERT_GT(prefetches.size(), 1);
+  // Wait roughly halfway through the initial 8 KiB window before issuing the
+  // second prefetch.
+  ASSERT_GT(source_->read_end_at_prefetch[1], prefetches[0].first + 4 * 1024);
+  // Without a growing window, ~1MB of 8KiB prefetches would take over 100
+  // calls.
+  ASSERT_LT(prefetches.size(), 20);
+  for (size_t i = 1; i < prefetches.size(); i++) {
+    ASSERT_GT(prefetches[i].first, prefetches[i - 1].first);
+    // Each prefetch starts within the range of the previous one, so the
+    // prefetched ranges cover the scan without gaps.
+    ASSERT_LE(prefetches[i].first,
+              prefetches[i - 1].first + prefetches[i - 1].second);
+    ASSERT_GE(prefetches[i].second, prefetches[i - 1].second);
+    // Each window is requested before the reader reaches it.
+    ASSERT_GT(prefetches[i].first, source_->read_end_at_prefetch[i]);
+  }
+  ASSERT_GE(prefetches.back().second, 256 * 1024);
+  ASSERT_LT(prefetches.back().second, 256 * 1024 + 2 * 1024);
+  ASSERT_GE(prefetches.back().first + prefetches.back().second,
+            table_->ApproximateOffsetOf(Key(kNumKeys - 1)));
+}
+
+TEST(TablePrefetchTest, ReverseScanPrefetchesWithGrowingWindow) {
+  std::unique_ptr<Iterator> iter{table_->NewIterator(ReadOptions())};
+  int count = 0;
+  for (iter->SeekToLast(); iter->Valid(); iter->Prev()) {
+    count++;
+  }
+  ASSERT_OK(iter->status());
+  ASSERT_EQ(kNumKeys, count);
+
+  const auto& prefetches = source_->prefetches;
+  ASSERT_GT(prefetches.size(), 1);
+  // Wait roughly halfway through the initial 8 KiB window before issuing the
+  // second prefetch.
+  ASSERT_LT(source_->read_start_at_prefetch[1],
+            prefetches[0].first + 6 * 1024);
+  ASSERT_LT(prefetches.size(), 20);
+  size_t max_window = prefetches[0].second;
+  for (size_t i = 1; i < prefetches.size(); i++) {
+    ASSERT_LT(prefetches[i].first, prefetches[i - 1].first);
+    // Each prefetch reaches up to at least the start of the previous window, so
+    // the prefetched ranges cover the reverse scan without gaps.
+    ASSERT_GE(prefetches[i].first + prefetches[i].second,
+              prefetches[i - 1].first);
+    if (prefetches[i].first > 0) {
+      ASSERT_GE(prefetches[i].second, prefetches[i - 1].second);
+    }
+    // Each window is requested before the reader reaches it.
+    ASSERT_LT(prefetches[i].first + prefetches[i].second,
+              source_->read_start_at_prefetch[i]);
+    max_window = std::max(max_window, prefetches[i].second);
+  }
+  ASSERT_GE(max_window, 256 * 1024);
+  ASSERT_EQ(0, prefetches.back().first);
+}
+
+TEST(TablePrefetchTest, PointLookupsDoNotPrefetch) {
+  std::unique_ptr<Iterator> iter{table_->NewIterator(ReadOptions())};
+  for (int i : {500, 10, 900, 300, 700, 50}) {
+    iter->Seek(Key(i));
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ(Key(i), iter->key().ToString());
+    iter->Next();
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ(Key(i + 1), iter->key().ToString());
+  }
+  ASSERT_OK(iter->status());
+  ASSERT_EQ(0, source_->prefetches.size());
+}
+
+TEST(TablePrefetchTest, BackwardSeekResetsPrefetchState) {
+  std::unique_ptr<Iterator> iter{table_->NewIterator(ReadOptions())};
+  iter->SeekToFirst();
+  while (iter->Valid() && source_->prefetches.size() < 4) {
+    iter->Next();
+  }
+  ASSERT_OK(iter->status());
+  ASSERT_EQ(4, source_->prefetches.size());
+
+  const size_t prefetches_before_seek = source_->prefetches.size();
+  iter->Seek(Key(5));
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ(Key(5), iter->key().ToString());
+  iter->Next();
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ(Key(6), iter->key().ToString());
+  ASSERT_EQ(prefetches_before_seek, source_->prefetches.size());
+
+  while (iter->Valid() && source_->prefetches.size() == prefetches_before_seek) {
+    iter->Next();
+  }
+  ASSERT_OK(iter->status());
+  ASSERT_EQ(prefetches_before_seek + 1, source_->prefetches.size());
+  // Prefetching restarted from the initial 8 KiB window (+1 block), not 128+ KiB.
+  ASSERT_LT(source_->prefetches.back().second, 16 * 1024);
+}
+
+TEST(TablePrefetchTest, CachedScanDoesNotPrefetch) {
+  std::unique_ptr<Cache> block_cache(NewLRUCache(4 * 1024 * 1024));
+  Options options;
+  options.block_size = 1024;
+  options.compression = kNoCompression;
+  options.block_cache = block_cache.get();
+
+  StringSink sink;
+  TableBuilder builder(options, &sink);
+  for (int i = 0; i < kNumKeys; i++) {
+    builder.Add(Key(i), std::string(1024, 'x'));
+  }
+  ASSERT_OK(builder.Finish());
+
+  PrefetchRecordingSource source(sink.contents());
+  Table* table = nullptr;
+  ASSERT_OK(Table::Open(options, &source, source.Size(), &table));
+
+  // Populate the block cache on the first scan.
+  {
+    std::unique_ptr<Iterator> iter{table->NewIterator(ReadOptions())};
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+    }
+    ASSERT_OK(iter->status());
+  }
+
+  source.prefetches.clear();
+  {
+    std::unique_ptr<Iterator> iter{table->NewIterator(ReadOptions())};
+    int count = 0;
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+      count++;
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(kNumKeys, count);
+  }
+  ASSERT_EQ(0, source.prefetches.size());
+  delete table;
 }
 
 }  // namespace leveldb

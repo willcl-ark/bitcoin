@@ -60,11 +60,14 @@ class LEVELDB_EXPORT Table {
 
  private:
   friend class TableCache;
+  struct IteratorState;
   struct Rep;
 
-  static Iterator* BlockReader(void*, const ReadOptions&, const Slice&);
   static Iterator* BlockReader(Table*, const ReadOptions&, const Slice&,
-                               bool prefetch_block);
+                               IteratorState* = nullptr);
+  static Iterator* PrefetchingBlockReader(void*, const ReadOptions&,
+                                          const Slice&);
+  static void DeleteIteratorState(void*, void*);
 
   explicit Table(Rep* rep) : rep_(rep) {}
 
