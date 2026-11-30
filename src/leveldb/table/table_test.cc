@@ -4,14 +4,19 @@
 
 #include "leveldb/table.h"
 
+#include <cstdio>
 #include <map>
+#include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "db/dbformat.h"
 #include "db/memtable.h"
 #include "db/write_batch_internal.h"
 #include "leveldb/db.h"
 #include "leveldb/env.h"
+#include "leveldb/filter_policy.h"
 #include "leveldb/iterator.h"
 #include "leveldb/table_builder.h"
 #include "table/block.h"
@@ -830,6 +835,75 @@ TEST(TableTest, ApproximateOffsetOfCompressed) {
   ASSERT_TRUE(Between(c.ApproximateOffsetOf("k04"), min_z, max_z));
   // Have now emitted two large compressible strings, so adjust expected offset.
   ASSERT_TRUE(Between(c.ApproximateOffsetOf("xyz"), 2 * min_z, 2 * max_z));
+}
+
+class PrefetchRecordingSource : public StringSource {
+ public:
+  using StringSource::StringSource;
+
+  Status Read(uint64_t offset, size_t n, Slice* result,
+              char* scratch) const override {
+    read_end = offset + n;
+    reads.emplace_back(offset, n);
+    return StringSource::Read(offset, n, result, scratch);
+  }
+
+  void Prefetch(uint64_t offset, size_t n) const override {
+    prefetches.emplace_back(offset, n);
+    read_end_at_prefetch.push_back(read_end);
+  }
+
+  mutable uint64_t read_end = 0;
+  mutable std::vector<std::pair<uint64_t, size_t>> reads;
+  mutable std::vector<std::pair<uint64_t, size_t>> prefetches;
+  mutable std::vector<uint64_t> read_end_at_prefetch;
+};
+
+TEST(TableTest, OpenPrefetchesMetadataAndFilter) {
+  std::unique_ptr<const FilterPolicy> filter_policy(NewBloomFilterPolicy(10));
+  Options options;
+  options.block_size = 1024;
+  options.compression = kNoCompression;
+  options.filter_policy = filter_policy.get();
+
+  StringSink sink;
+  TableBuilder builder(options, &sink);
+  for (int i = 0; i < 200; i++) {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%06d", i);
+    builder.Add(buf, std::string(128, 'v'));
+  }
+  ASSERT_OK(builder.Finish());
+
+  PrefetchRecordingSource source(sink.contents());
+  Table* table = nullptr;
+  ASSERT_OK(Table::Open(options, &source, source.Size(), &table));
+  delete table;
+
+  ASSERT_EQ(2, source.prefetches.size());
+  // First prefetch covers the metaindex, index, and footer up to EOF.
+  ASSERT_LT(source.prefetches[0].first, source.Size());
+  ASSERT_EQ(source.Size(),
+            source.prefetches[0].first + source.prefetches[0].second);
+  // Second prefetch covers the filter block placed immediately before them.
+  ASSERT_GT(source.prefetches[1].second, 0);
+  ASSERT_LE(source.prefetches[1].first + source.prefetches[1].second,
+            source.prefetches[0].first);
+
+  // reads[0] is the footer; every subsequent metadata/filter read should fall
+  // inside one of the prefetched ranges.
+  ASSERT_EQ(4, source.reads.size());
+  for (size_t i = 1; i < source.reads.size(); i++) {
+    const auto& r = source.reads[i];
+    bool covered = false;
+    for (const auto& p : source.prefetches) {
+      if (p.first <= r.first && p.first + p.second >= r.first + r.second) {
+        covered = true;
+        break;
+      }
+    }
+    ASSERT_TRUE(covered);
+  }
 }
 
 }  // namespace leveldb

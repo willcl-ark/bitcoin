@@ -4,6 +4,9 @@
 
 #include "leveldb/table.h"
 
+#include <algorithm>
+#include <limits>
+
 #include "leveldb/cache.h"
 #include "leveldb/comparator.h"
 #include "leveldb/env.h"
@@ -58,6 +61,17 @@ Status Table::Open(const Options& options, RandomAccessFile* file,
     ReadOptions opt;
     if (options.paranoid_checks) {
       opt.verify_checksums = true;
+    }
+    // The metaindex and index blocks sit together at the end of the table and
+    // are read immediately, so prefetch them together.
+    const uint64_t meta_offset = footer.metaindex_handle().offset();
+    const uint64_t index_offset = footer.index_handle().offset();
+    const uint64_t prefetch_offset = std::min(meta_offset, index_offset);
+    if (prefetch_offset < size) {
+      const uint64_t prefetch_len = size - prefetch_offset;
+      file->Prefetch(prefetch_offset,
+                     static_cast<size_t>(std::min<uint64_t>(
+                         prefetch_len, std::numeric_limits<size_t>::max())));
     }
     s = ReadBlock(file, opt, footer.index_handle(), &index_block_contents);
   }
@@ -124,6 +138,12 @@ void Table::ReadFilter(const Slice& filter_handle_value) {
     opt.verify_checksums = true;
   }
   BlockContents block;
+  if (filter_handle.size() <=
+      std::numeric_limits<size_t>::max() - kBlockTrailerSize) {
+    rep_->file->Prefetch(
+        filter_handle.offset(),
+        static_cast<size_t>(filter_handle.size() + kBlockTrailerSize));
+  }
   if (!ReadBlock(rep_->file, opt, filter_handle, &block).ok()) {
     return;
   }
