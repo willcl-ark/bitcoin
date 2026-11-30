@@ -33,26 +33,21 @@ buffering or reassembly.
 
 ## Prerequisites
 
-The ZeroMQ feature in Bitcoin Core requires the ZeroMQ API >= 4.0.0
-[libzmq](https://github.com/zeromq/libzmq/releases).
-For version information, see [dependencies.md](dependencies.md).
-Typically, it is packaged by distributions as something like
-*libzmq3-dev*. The C++ wrapper for ZeroMQ is *not* needed.
+Bitcoin Core includes a built-in ZMTP 3.x (NULL mechanism) `PUB` server, so no
+external ZeroMQ (`libzmq`) library is required to build or run `bitcoind`.
 
 In order to run the example Python client scripts in the `contrib/zmq/`
-directory, one must also install [PyZMQ](https://github.com/zeromq/pyzmq)
+directory, one must install [PyZMQ](https://github.com/zeromq/pyzmq)
 (generally with `pip install pyzmq`), though this is not necessary for daemon
 operation.
 
 ## Enabling
 
-By default, the ZeroMQ feature is not automatically compiled.
-To enable, use `-DWITH_ZMQ=ON` when configuring the build system:
-
-    $ cmake -B build -DWITH_ZMQ=ON
-
-To actually enable operation, one must set the appropriate options on
-the command line or in the configuration file.
+ZMQ notification support is always compiled in. To enable operation at runtime,
+one must set the appropriate options on the command line or in the
+configuration file. Supported endpoint schemes are `tcp://` (IPv4, IPv6,
+hostname, or `*`; hostnames other than `localhost` require `-dns=1`) and
+`unix:` / `ipc://` (Unix domain sockets on supported platforms).
 
 ## Usage
 
@@ -153,21 +148,31 @@ The 8-byte LE uints correspond to _mempool sequence number_ and the types of bod
 
 ### Implementing ZMQ client
 
-ZeroMQ endpoint specifiers for TCP (and others) are documented in the
-[ZeroMQ API](https://libzmq.readthedocs.io/en/zeromq4-x/).
+Bitcoin Core includes a built-in ZMTP 3.x (`NULL` security mechanism) `PUB`
+server compatible with standard ZeroMQ `SUB` and `XSUB` clients.
 
-Client side, then, the ZeroMQ subscriber socket must have the
-ZMQ_SUBSCRIBE option set to one or either of these prefixes (for
-instance, just `hash`); without doing so will result in no messages
-arriving. Please see [`contrib/zmq/zmq_sub.py`](/contrib/zmq/zmq_sub.py) for a working example.
+Supported bind endpoint formats are:
 
-The ZMQ_PUB socket's ZMQ_TCP_KEEPALIVE option is enabled. This means that
-the underlying SO_KEEPALIVE option is enabled when using a TCP transport.
-The effective TCP keepalive values are managed through the underlying
-operating system configuration and must be configured prior to connection establishment.
+- `tcp://<host>:<port>`, where `<host>` is an IPv4 address, bracketed IPv6
+  address, hostname, or `*` (`0.0.0.0`), and `<port>` is non-zero (`1-65535`).
+  Network interface names (such as `eth0`) and ephemeral port `0` are not
+  supported. Hostname resolution follows `-dns` and prefers IPv4 addresses,
+  falling back to IPv6 when no IPv4 address resolves.
+- `ipc://<path>` or `unix:<path>` on platforms that support UNIX domain sockets
+  (including Linux abstract namespace sockets such as `ipc://@<name>` /
+  `unix:@<name>`).
 
-For example, when running on GNU/Linux, one might use the following
-to lower the keepalive setting to 10 minutes:
+Client side, the ZeroMQ subscriber socket must have the `ZMQ_SUBSCRIBE` option
+set to one or more of the notification prefixes (for instance, just `hash`);
+without doing so, no messages will arrive. Please see
+[`contrib/zmq/zmq_sub.py`](/contrib/zmq/zmq_sub.py) for a working example.
+
+Accepted TCP subscriber connections enable `SO_KEEPALIVE`. The effective TCP
+keepalive timers are managed through the underlying operating system
+configuration.
+
+For example, when running on GNU/Linux, one might use the following to lower
+the keepalive setting to 10 minutes:
 
     sudo sysctl -w net.ipv4.tcp_keepalive_time=600
 
@@ -175,15 +180,25 @@ Setting the keepalive values appropriately for your operating environment may
 improve connectivity in situations where long-lived connections are silently
 dropped by network middle boxes.
 
-Also, the socket's ZMQ_IPV6 option is enabled to accept connections from IPv6
-hosts as well. If needed, this option has to be set on the client side too.
+IPv6 endpoints bind IPv6 sockets directly (`IPV6_V6ONLY=1`). Binding the IPv6
+wildcard `tcp://[::]:<port>` clears `IPV6_V6ONLY` where supported by the OS so
+both IPv4 and IPv6 subscribers can connect. Subscribers connecting to IPv6
+addresses should also enable `ZMQ_IPV6` on the client socket.
+
+The built-in server accepts up to 128 concurrent subscriber connections across
+all endpoints (fewer if the system file-descriptor limit is tight), with a
+10-second handshake timeout. Each unique bind address maintains one TCP or UNIX
+listener, and each topic's `-zmqpub*hwm` limit is enforced independently per
+subscriber (`-zmqpub*hwm=0` disables the per-topic message-count limit up to
+internal safety caps of 100,000 messages and 128 MiB per subscriber).
 
 ## Remarks
 
-From the perspective of bitcoind, the ZeroMQ socket is write-only; PUB
-sockets don't even have a read function. Thus, there is no state
-introduced into bitcoind directly. Furthermore, no information is
-broadcast that wasn't already received from the public P2P network.
+The built-in ZMQ server parses incoming ZMTP frames from connected clients
+(greetings, `READY`, subscriptions, and `PING`/`PONG` heartbeats) and
+maintains bounded per-client subscription tables and outbound queues.
+No information is broadcast that wasn't already received from the public
+P2P network.
 
 No authentication or authorization is done on connecting clients; it
 is assumed that the ZeroMQ port is exposed only to trusted entities,

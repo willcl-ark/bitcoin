@@ -739,6 +739,9 @@ and its `cs_KeyStore` lock for example).
 - [TorControlThread (`b-torcontrol`)](https://doxygen.bitcoincore.org/class_tor_controller.html#torcontrol)
   : Thread for tor connections.
 
+- `ZmqServer` (`b-zmq`)
+  : Thread for publishing ZMQ notifications to subscribed clients.
+
 - Net threads:
 
   - [ThreadMessageHandler (`b-msghand`)](https://doxygen.bitcoincore.org/class_c_connman.html#msghand)

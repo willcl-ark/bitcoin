@@ -104,21 +104,6 @@ Otherwise, if you don't need QR encoding support, you can pass `-DWITH_QRENCODE=
 
 ---
 
-#### ZMQ Dependencies
-
-Bitcoin Core can provide notifications via ZeroMQ. To compile ZMQ support, install the following dependency and pass `-DWITH_ZMQ=ON` when configuring.
-Skip if you do not need ZMQ functionality.
-
-``` bash
-brew install zeromq pkgconf
-```
-
-Check out the [further configuration](#further-configuration) section for more information.
-
-For more information on ZMQ, see: [zmq.md](zmq.md)
-
----
-
 #### Test Suite Dependencies
 
 See [`test/README.md`](/test/README.md#dependencies-and-prerequisites).
