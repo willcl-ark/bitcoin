@@ -8,17 +8,19 @@
 #include <primitives/transaction.h>
 #include <validationinterface.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <list>
 #include <memory>
 #include <optional>
+#include <span>
+#include <string>
 #include <vector>
 
 class ArgsManager;
 class CBlockIndex;
-class CZMQAbstractNotifier;
+class uint256;
 
 namespace zmq {
 class ZmqServer;
@@ -27,12 +29,31 @@ class ZmqServer;
 class CZMQNotificationInterface final : public CValidationInterface
 {
 public:
+    static constexpr int DEFAULT_ZMQ_SNDHWM{1000};
+
+    enum class Topic : uint8_t {
+        HashBlock,
+        HashTx,
+        RawBlock,
+        RawTx,
+        Sequence,
+    };
+    static constexpr size_t NUM_TOPICS{5};
+
+    struct ActiveNotifier {
+        std::string type;
+        std::string address;
+        int hwm;
+    };
+
+    using GetBlockByIndexFn = std::function<bool(std::vector<std::byte>&, const CBlockIndex&)>;
+
     ~CZMQNotificationInterface();
 
-    std::list<const CZMQAbstractNotifier*> GetActiveNotifiers() const;
+    std::vector<ActiveNotifier> GetActiveNotifiers() const;
 
     static size_t CountConfiguredEndpoints(const ArgsManager& args);
-    static std::unique_ptr<CZMQNotificationInterface> Create(std::function<bool(std::vector<std::byte>&, const CBlockIndex&)> get_block_by_index, std::optional<size_t> max_connections = std::nullopt);
+    static std::unique_ptr<CZMQNotificationInterface> Create(GetBlockByIndexFn get_block_by_index, std::optional<size_t> max_connections = std::nullopt);
 
 protected:
     bool Initialize(size_t max_connections);
@@ -46,10 +67,25 @@ protected:
     void UpdatedBlockTip(const CBlockIndex *pindexNew, const CBlockIndex *pindexFork, bool fInitialDownload) override;
 
 private:
-    CZMQNotificationInterface();
+    struct Notifier {
+        std::string address;
+        size_t endpoint{0};
+        int hwm{DEFAULT_ZMQ_SNDHWM};
+        uint32_t sequence{0};
+    };
+
+    explicit CZMQNotificationInterface(GetBlockByIndexFn get_block_by_index);
+
+    std::vector<Notifier>& Notifiers(Topic topic) { return m_notifiers[static_cast<size_t>(topic)]; }
+    const std::vector<Notifier>& Notifiers(Topic topic) const { return m_notifiers[static_cast<size_t>(topic)]; }
+
+    void Publish(Topic topic, std::span<const std::byte> data);
+    void PublishTransaction(const CTransaction& transaction);
+    void PublishSequence(const uint256& hash, char label, std::optional<uint64_t> sequence = {});
 
     std::unique_ptr<zmq::ZmqServer> m_server;
-    std::list<std::unique_ptr<CZMQAbstractNotifier>> notifiers;
+    GetBlockByIndexFn m_get_block_by_index;
+    std::array<std::vector<Notifier>, NUM_TOPICS> m_notifiers;
 };
 
 extern std::unique_ptr<CZMQNotificationInterface> g_zmq_notification_interface;

@@ -3,9 +3,7 @@
 # file COPYING or https://opensource.org/license/mit/.
 
 add_library(bitcoin_zmq STATIC EXCLUDE_FROM_ALL
-  zmqabstractnotifier.cpp
   zmqnotificationinterface.cpp
-  zmqpublishnotifier.cpp
   zmqrpc.cpp
   zmqserver.cpp
   zmtp.cpp
