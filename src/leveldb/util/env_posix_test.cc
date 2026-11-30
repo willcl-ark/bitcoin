@@ -211,6 +211,37 @@ TEST(EnvPosixTest, TestOpenOnRead) {
   ASSERT_OK(env_->DeleteFile(test_file));
 }
 
+TEST(EnvPosixTest, TestMmapPrefetch) {
+  std::string test_dir;
+  ASSERT_OK(env_->GetTestDirectory(&test_dir));
+  std::string test_file = test_dir + "/mmap_prefetch.txt";
+
+  constexpr size_t kFileSize = 16 * 1024;
+  std::string data(kFileSize, '\0');
+  for (size_t i = 0; i < kFileSize; i++) {
+    data[i] = static_cast<char>('a' + (i % 26));
+  }
+  ASSERT_OK(WriteStringToFile(env_, data, test_file));
+
+  leveldb::RandomAccessFile* file = nullptr;
+  ASSERT_OK(env_->NewRandomAccessFile(test_file, &file));
+
+  file->Prefetch(0, 4096);
+  file->Prefetch(123, 5000);
+  file->Prefetch(123, 0);
+  file->Prefetch(10000, 100000);
+  file->Prefetch(kFileSize, 4096);
+  file->Prefetch(kFileSize + 100, 4096);
+
+  char scratch[128];
+  Slice read_result;
+  ASSERT_OK(file->Read(123, sizeof(scratch), &read_result, scratch));
+  ASSERT_EQ(data.substr(123, sizeof(scratch)), read_result.ToString());
+
+  delete file;
+  ASSERT_OK(env_->DeleteFile(test_file));
+}
+
 #if HAVE_O_CLOEXEC
 
 TEST(EnvPosixTest, TestCloseOnExecSequentialFile) {
