@@ -136,16 +136,13 @@ class HelpRpcTest(BitcoinTestFramework):
         # command titles
         titles = [line[3:-3] for line in node.help().splitlines() if line.startswith('==')]
 
-        components = ['Blockchain', 'Control', 'Mining', 'Network', 'Rawtransactions', 'Util']
+        components = ['Blockchain', 'Control', 'Mining', 'Network', 'Rawtransactions', 'Util', 'Zmq']
 
         if self.is_wallet_compiled():
             components.append('Wallet')
 
         if self.is_external_signer_compiled():
             components.append('Signer')
-
-        if self.is_zmq_compiled():
-            components.append('Zmq')
 
         assert_equal(titles, sorted(components))
 

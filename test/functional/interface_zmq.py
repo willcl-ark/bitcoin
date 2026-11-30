@@ -112,7 +112,6 @@ class ZMQTest (BitcoinTestFramework):
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_py3_zmq()
-        self.skip_if_no_bitcoind_zmq()
 
     def run_test(self):
         self.wallet = MiniWallet(self.nodes[0])
@@ -127,6 +126,9 @@ class ZMQTest (BitcoinTestFramework):
             self.test_mempool_sync()
             self.test_reorg()
             self.test_multiple_interfaces()
+            self.test_wildcard_bind()
+            self.test_prefix_and_unsubscribe()
+            self.test_slow_subscriber_isolation()
             self.test_ipv6()
         finally:
             # Destroy the ZMQ context.
@@ -569,6 +571,125 @@ class ZMQTest (BitcoinTestFramework):
         # Should receive the same block hash on both subscribers
         assert_equal(self.nodes[0].getbestblockhash(), subscribers[0].receive().hex())
         assert_equal(self.nodes[0].getbestblockhash(), subscribers[1].receive().hex())
+
+    def test_wildcard_bind(self):
+        self.log.info("Testing wildcard bind tcp://*:<port>")
+        bind_addr = f"tcp://*:{self.zmq_port_base}"
+        connect_addr = f"tcp://127.0.0.1:{self.zmq_port_base}"
+
+        socket = self.ctx.socket(zmq.SUB)
+        sub = ZMQSubscriber(socket, b"hashblock")
+        self.restart_node(0, [f"-zmqpubhashblock={bind_addr}"])
+        sub.socket.connect(connect_addr)
+
+        sub.socket.set(zmq.RCVTIMEO, 1000)
+        while True:
+            test_block = ZMQTestSetupBlock(self, self.nodes[0])
+            try:
+                while not test_block.caused_notification(sub.receive().hex()):
+                    pass
+                break
+            except zmq.error.Again:
+                pass
+
+        sub.socket.set(zmq.RCVTIMEO, int(60 * self.options.timeout_factor * 1000))
+        self.generatetoaddress(self.nodes[0], 1, ADDRESS_BCRT1_UNSPENDABLE, sync_fun=self.no_op)
+        assert_equal(self.nodes[0].getbestblockhash(), sub.receive().hex())
+
+    def test_prefix_and_unsubscribe(self):
+        self.log.info("Testing prefix subscriptions and unsubscribe/resubscribe")
+        addr = f"tcp://127.0.0.1:{self.zmq_port_base}"
+        sock = self.ctx.socket(zmq.SUB)
+        sock.setsockopt(zmq.SUBSCRIBE, b"hash")
+        self.restart_node(0, [f"-zmqpubhashblock={addr}", f"-zmqpubhashtx={addr}"])
+        sock.connect(addr)
+
+        sock.set(zmq.RCVTIMEO, 1000)
+        while True:
+            block_hash = self.generatetoaddress(self.nodes[0], 1, ADDRESS_BCRT1_UNSPENDABLE, sync_fun=self.no_op)[0]
+            try:
+                topics = set()
+                while len(topics) < 2:
+                    topic, body, _seq = sock.recv_multipart()
+                    if topic == b"hashblock" and body.hex() == block_hash:
+                        topics.add(topic)
+                    elif topic == b"hashtx":
+                        topics.add(topic)
+                break
+            except zmq.error.Again:
+                pass
+
+        # Unsubscribe from prefix "hash" and subscribe only to "hashblock".
+        sock.setsockopt(zmq.UNSUBSCRIBE, b"hash")
+        sock.setsockopt(zmq.SUBSCRIBE, b"hashblock")
+        sock.set(zmq.RCVTIMEO, int(60 * self.options.timeout_factor * 1000))
+
+        # Wait for CANCEL("hash") + SUBSCRIBE("hashblock") to take effect:
+        # generate blocks until a hashblock notification arrives with no hashtx
+        # preceding it for that block.
+        consecutive_hashblock_only = 0
+        while consecutive_hashblock_only < 2:
+            block_hash = self.generatetoaddress(self.nodes[0], 1, ADDRESS_BCRT1_UNSPENDABLE, sync_fun=self.no_op)[0]
+            saw_hashtx = False
+            while True:
+                topic, body, _seq = sock.recv_multipart()
+                if topic == b"hashtx":
+                    saw_hashtx = True
+                elif topic == b"hashblock" and body.hex() == block_hash:
+                    consecutive_hashblock_only = 0 if saw_hashtx else consecutive_hashblock_only + 1
+                    break
+
+        # Re-subscribe to "hashtx" and verify both topics arrive again.
+        sock.setsockopt(zmq.SUBSCRIBE, b"hashtx")
+        sock.set(zmq.RCVTIMEO, 1000)
+        while True:
+            block_hash = self.generatetoaddress(self.nodes[0], 1, ADDRESS_BCRT1_UNSPENDABLE, sync_fun=self.no_op)[0]
+            try:
+                topics = set()
+                while len(topics) < 2:
+                    topic, body, _seq = sock.recv_multipart()
+                    if topic == b"hashtx":
+                        topics.add(topic)
+                    elif topic == b"hashblock" and body.hex() == block_hash:
+                        topics.add(topic)
+                break
+            except zmq.error.Again:
+                pass
+
+    def test_slow_subscriber_isolation(self):
+        self.log.info("Testing that an unread subscriber does not stall another subscriber")
+        addr = f"tcp://127.0.0.1:{self.zmq_port_base}"
+        slow_sock = self.ctx.socket(zmq.SUB)
+        slow_sock.setsockopt(zmq.RCVHWM, 1)
+        slow_sock.setsockopt(zmq.LINGER, 0)
+        slow_sub = ZMQSubscriber(slow_sock, b"hashblock")
+
+        fast_sock = self.ctx.socket(zmq.SUB)
+        fast_sub = ZMQSubscriber(fast_sock, b"hashblock")
+
+        self.restart_node(0, [f"-zmqpubhashblock={addr}", "-zmqpubhashblockhwm=2"])
+        slow_sub.socket.connect(addr)
+        fast_sub.socket.connect(addr)
+
+        for sub in (slow_sub, fast_sub):
+            sub.socket.set(zmq.RCVTIMEO, 1000)
+        while True:
+            test_block = ZMQTestSetupBlock(self, self.nodes[0])
+            ok = True
+            for sub in (slow_sub, fast_sub):
+                try:
+                    while not test_block.caused_notification(sub.receive().hex()):
+                        pass
+                except zmq.error.Again:
+                    ok = False
+            if ok:
+                break
+
+        # Stop reading from slow_sub and verify fast_sub still receives all blocks.
+        fast_sub.socket.set(zmq.RCVTIMEO, int(60 * self.options.timeout_factor * 1000))
+        hashes = self.generatetoaddress(self.nodes[0], 10, ADDRESS_BCRT1_UNSPENDABLE, sync_fun=self.no_op)
+        for expected_hash in hashes:
+            assert_equal(expected_hash, fast_sub.receive().hex())
 
     def test_ipv6(self):
         if not test_ipv6_local():

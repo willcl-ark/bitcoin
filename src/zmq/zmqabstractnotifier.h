@@ -14,6 +14,10 @@ class CBlockIndex;
 class CTransaction;
 class CZMQAbstractNotifier;
 
+namespace zmq {
+class ZmqServer;
+} // namespace zmq
+
 using CZMQNotifierFactory = std::function<std::unique_ptr<CZMQAbstractNotifier>()>;
 
 class CZMQAbstractNotifier
@@ -21,7 +25,7 @@ class CZMQAbstractNotifier
 public:
     static constexpr int DEFAULT_ZMQ_SNDHWM {1000};
 
-    virtual ~CZMQAbstractNotifier();
+    virtual ~CZMQAbstractNotifier() = default;
 
     template <typename T>
     static std::unique_ptr<CZMQAbstractNotifier> Create()
@@ -40,7 +44,7 @@ public:
         }
     }
 
-    virtual bool Initialize(void *pcontext) = 0;
+    virtual bool Initialize(zmq::ZmqServer& server) = 0;
     virtual void Shutdown() = 0;
 
     // Notifies of ConnectTip result, i.e., new active tip only
@@ -57,7 +61,6 @@ public:
     virtual bool NotifyTransaction(const CTransaction &transaction);
 
 protected:
-    void* psocket{nullptr};
     std::string type;
     std::string address;
     int outbound_message_high_water_mark{DEFAULT_ZMQ_SNDHWM}; // aka SNDHWM

@@ -6,31 +6,37 @@
 #define BITCOIN_ZMQ_ZMQPUBLISHNOTIFIER_H
 
 #include <zmq/zmqabstractnotifier.h>
+#include <zmq/zmqserver.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
+#include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 class CBlockIndex;
+class CTransaction;
 
 class CZMQAbstractPublishNotifier : public CZMQAbstractNotifier
 {
 private:
-    uint32_t nSequence {0U}; //!< upcounting per message sequence number
+    uint32_t nSequence{0U}; //!< upcounting per message sequence number
+    zmq::ZmqServer* m_server{nullptr};
+    std::optional<zmq::ZmqServer::EndpointId> m_endpoint;
 
 public:
-
     /* send zmq multipart message
        parts:
           * command
           * data
           * message sequence number
     */
-    bool SendZmqMessage(const char *command, const void* data, size_t size);
+    bool SendZmqMessage(std::string_view command, std::span<const std::byte> data);
 
-    bool Initialize(void *pcontext) override;
+    bool Initialize(zmq::ZmqServer& server) override;
     void Shutdown() override;
 };
 

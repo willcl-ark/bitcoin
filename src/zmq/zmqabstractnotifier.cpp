@@ -4,12 +4,7 @@
 
 #include <zmq/zmqabstractnotifier.h>
 
-#include <cassert>
-
-CZMQAbstractNotifier::~CZMQAbstractNotifier()
-{
-    assert(!psocket);
-}
+#include <cstdint>
 
 bool CZMQAbstractNotifier::NotifyBlock(const CBlockIndex * /*CBlockIndex*/)
 {

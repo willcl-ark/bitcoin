@@ -1058,11 +1058,6 @@ class BitcoinTestFramework(metaclass=BitcoinTestMetaClass):
         if os.name != 'posix':
             raise SkipTest("not on a POSIX system")
 
-    def skip_if_no_bitcoind_zmq(self):
-        """Skip the running test if bitcoind has not been compiled with zmq support."""
-        if not self.is_zmq_compiled():
-            raise SkipTest("bitcoind has not been built with zmq enabled.")
-
     def skip_if_no_wallet(self):
         """Skip the running test if wallet has not been compiled."""
         self.uses_wallet = True
@@ -1174,10 +1169,6 @@ class BitcoinTestFramework(metaclass=BitcoinTestMetaClass):
     def is_bitcoin_chainstate_compiled(self):
         """Checks whether bitcoin-chainstate was compiled."""
         return self.config.getboolean("components", "ENABLE_BITCOIN_CHAINSTATE")
-
-    def is_zmq_compiled(self):
-        """Checks whether the zmq module was compiled."""
-        return self.config.getboolean("components", "ENABLE_ZMQ")
 
     def is_embedded_asmap_compiled(self):
         """Checks whether ASMap data was embedded during compilation."""

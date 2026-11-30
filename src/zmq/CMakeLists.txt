@@ -7,15 +7,13 @@ add_library(bitcoin_zmq STATIC EXCLUDE_FROM_ALL
   zmqnotificationinterface.cpp
   zmqpublishnotifier.cpp
   zmqrpc.cpp
-  zmqutil.cpp
-)
-target_compile_definitions(bitcoin_zmq
-  INTERFACE
-    ENABLE_ZMQ=1
+  zmqserver.cpp
+  zmtp.cpp
 )
 target_link_libraries(bitcoin_zmq
   PRIVATE
     core_interface
+    bitcoin_common
+    bitcoin_util
     univalue
-    zeromq
 )

@@ -135,11 +135,10 @@
 #include <csignal>
 #endif
 
-#ifdef ENABLE_ZMQ
 #include <zmq/zmqabstractnotifier.h>
 #include <zmq/zmqnotificationinterface.h>
 #include <zmq/zmqrpc.h>
-#endif
+#include <zmq/zmqserver.h>
 
 #ifdef ENABLE_EMBEDDED_ASMAP
 #include <node/data/ip_asn.dat.h>
@@ -414,12 +413,10 @@ void Shutdown(NodeContext& node)
         ipc->disconnectIncoming();
     }
 
-#ifdef ENABLE_ZMQ
     if (g_zmq_notification_interface) {
         if (node.validation_signals) node.validation_signals->UnregisterValidationInterface(g_zmq_notification_interface.get());
         g_zmq_notification_interface.reset();
     }
-#endif
 
     node.chain_clients.clear();
     if (node.validation_signals) {
@@ -637,29 +634,16 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
 
     g_wallet_init_interface.AddWalletOptions(argsman);
 
-#ifdef ENABLE_ZMQ
     argsman.AddArg("-zmqpubhashblock=<address>", "Enable publish hash block in <address>", ArgsManager::ALLOW_ANY, OptionsCategory::ZMQ);
     argsman.AddArg("-zmqpubhashtx=<address>", "Enable publish hash transaction in <address>", ArgsManager::ALLOW_ANY, OptionsCategory::ZMQ);
     argsman.AddArg("-zmqpubrawblock=<address>", "Enable publish raw block in <address>", ArgsManager::ALLOW_ANY, OptionsCategory::ZMQ);
     argsman.AddArg("-zmqpubrawtx=<address>", "Enable publish raw transaction in <address>", ArgsManager::ALLOW_ANY, OptionsCategory::ZMQ);
     argsman.AddArg("-zmqpubsequence=<address>", "Enable publish hash block and tx sequence in <address>", ArgsManager::ALLOW_ANY, OptionsCategory::ZMQ);
-    argsman.AddArg("-zmqpubhashblockhwm=<n>", strprintf("Set publish hash block outbound message high water mark (default: %d)", CZMQAbstractNotifier::DEFAULT_ZMQ_SNDHWM), ArgsManager::ALLOW_ANY, OptionsCategory::ZMQ);
-    argsman.AddArg("-zmqpubhashtxhwm=<n>", strprintf("Set publish hash transaction outbound message high water mark (default: %d)", CZMQAbstractNotifier::DEFAULT_ZMQ_SNDHWM), ArgsManager::ALLOW_ANY, OptionsCategory::ZMQ);
-    argsman.AddArg("-zmqpubrawblockhwm=<n>", strprintf("Set publish raw block outbound message high water mark (default: %d)", CZMQAbstractNotifier::DEFAULT_ZMQ_SNDHWM), ArgsManager::ALLOW_ANY, OptionsCategory::ZMQ);
-    argsman.AddArg("-zmqpubrawtxhwm=<n>", strprintf("Set publish raw transaction outbound message high water mark (default: %d)", CZMQAbstractNotifier::DEFAULT_ZMQ_SNDHWM), ArgsManager::ALLOW_ANY, OptionsCategory::ZMQ);
-    argsman.AddArg("-zmqpubsequencehwm=<n>", strprintf("Set publish hash sequence message high water mark (default: %d)", CZMQAbstractNotifier::DEFAULT_ZMQ_SNDHWM), ArgsManager::ALLOW_ANY, OptionsCategory::ZMQ);
-#else
-    hidden_args.emplace_back("-zmqpubhashblock=<address>");
-    hidden_args.emplace_back("-zmqpubhashtx=<address>");
-    hidden_args.emplace_back("-zmqpubrawblock=<address>");
-    hidden_args.emplace_back("-zmqpubrawtx=<address>");
-    hidden_args.emplace_back("-zmqpubsequence=<n>");
-    hidden_args.emplace_back("-zmqpubhashblockhwm=<n>");
-    hidden_args.emplace_back("-zmqpubhashtxhwm=<n>");
-    hidden_args.emplace_back("-zmqpubrawblockhwm=<n>");
-    hidden_args.emplace_back("-zmqpubrawtxhwm=<n>");
-    hidden_args.emplace_back("-zmqpubsequencehwm=<n>");
-#endif
+    argsman.AddArg("-zmqpubhashblockhwm=<n>", strprintf("Set publish hash block outbound message high water mark (default: %d; 0 = unlimited up to internal safety caps)", CZMQAbstractNotifier::DEFAULT_ZMQ_SNDHWM), ArgsManager::ALLOW_ANY, OptionsCategory::ZMQ);
+    argsman.AddArg("-zmqpubhashtxhwm=<n>", strprintf("Set publish hash transaction outbound message high water mark (default: %d; 0 = unlimited up to internal safety caps)", CZMQAbstractNotifier::DEFAULT_ZMQ_SNDHWM), ArgsManager::ALLOW_ANY, OptionsCategory::ZMQ);
+    argsman.AddArg("-zmqpubrawblockhwm=<n>", strprintf("Set publish raw block outbound message high water mark (default: %d; 0 = unlimited up to internal safety caps)", CZMQAbstractNotifier::DEFAULT_ZMQ_SNDHWM), ArgsManager::ALLOW_ANY, OptionsCategory::ZMQ);
+    argsman.AddArg("-zmqpubrawtxhwm=<n>", strprintf("Set publish raw transaction outbound message high water mark (default: %d; 0 = unlimited up to internal safety caps)", CZMQAbstractNotifier::DEFAULT_ZMQ_SNDHWM), ArgsManager::ALLOW_ANY, OptionsCategory::ZMQ);
+    argsman.AddArg("-zmqpubsequencehwm=<n>", strprintf("Set publish hash sequence message high water mark (default: %d; 0 = unlimited up to internal safety caps)", CZMQAbstractNotifier::DEFAULT_ZMQ_SNDHWM), ArgsManager::ALLOW_ANY, OptionsCategory::ZMQ);
 
     argsman.AddArg("-checkblocks=<n>", strprintf("How many blocks to check at startup (default: %u, 0 = all)", DEFAULT_CHECKBLOCKS), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
     argsman.AddArg("-checklevel=<n>", strprintf("How thorough the block verification of -checkblocks is: %s (0-4, default: %u)", Join(CHECKLEVEL_DOC, ", "), DEFAULT_CHECKLEVEL), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
@@ -889,6 +873,7 @@ void InitLogging(const ArgsManager& args)
 namespace { // Variables internal to initialization process only
 
 int num_p2p_max_connections;
+size_t num_zmq_max_connections{zmq::MAX_ZMQ_CONNECTIONS};
 int available_fds;
 ServiceFlags g_local_services = ServiceFlags(NODE_NETWORK_LIMITED | NODE_WITNESS);
 int64_t peer_connect_timeout;
@@ -1115,6 +1100,11 @@ bool AppInitParameterInteraction(const ArgsManager& args)
         user_rpc_max_connections = 0;
     }
 
+    const size_t zmq_addresses{CZMQNotificationInterface::CountConfiguredEndpoints(args)};
+    const size_t zmq_wakeup_fds{zmq_addresses > 0 ? 2U : 0U};
+    const size_t min_zmq_connections{zmq_addresses > 0 ? 1U : 0U};
+    const size_t default_zmq_max_connections{zmq_addresses > 0 ? zmq::MAX_ZMQ_CONNECTIONS : 0U};
+
     // Reserve enough FDs to account for the bare minimum, plus any manual connections, plus the bound interfaces.
     // Every element is an int >= 0 so summing in int64_t cannot overflow.
     // RaiseFileDescriptorLimit() accepts an int so we check that limit before casting.
@@ -1125,7 +1115,10 @@ bool AppInitParameterInteraction(const ArgsManager& args)
                               user_rpc_max_connections +
                               user_p2p_max_connections +
                               static_cast<int64_t>(ipc_fds) +
-                              static_cast<int64_t>(max_private);
+                              static_cast<int64_t>(max_private) +
+                              static_cast<int64_t>(zmq_addresses) +
+                              static_cast<int64_t>(zmq_wakeup_fds) +
+                              static_cast<int64_t>(default_zmq_max_connections);
     if (total_fds > std::numeric_limits<int>::max()) {
         return InitError(Untranslated("Too many file descriptors requested. Try lower values for -rpcmaxconnections "
                                       "or -maxconnections, or fewer settings of "
@@ -1138,7 +1131,10 @@ bool AppInitParameterInteraction(const ArgsManager& args)
                            num_p2p_bind +
                            num_rpc_bind +
                            user_rpc_max_connections +
-                           static_cast<int>(ipc_fds);
+                           static_cast<int>(ipc_fds) +
+                           static_cast<int>(zmq_addresses) +
+                           static_cast<int>(zmq_wakeup_fds) +
+                           static_cast<int>(min_zmq_connections);
 
     // Try raising the FD limit to what the user wants (available_fds may be smaller than the requested amount if this fails)
     available_fds = RaiseFileDescriptorLimit(static_cast<int>(total_fds));
@@ -1151,7 +1147,10 @@ bool AppInitParameterInteraction(const ArgsManager& args)
         return InitError(strprintf(_("Not enough file descriptors available. %d available, %d required."), available_fds, min_required_fds));
 
     // The system can support our minimum but not the full amount the user requested.
-    if (available_fds < total_fds) {
+    // Exclude reclaimable ZMQ subscriber slots here so adding a ZMQ listener does not
+    // abort startup when the requested extra RPC connections still fit.
+    const int64_t non_reclaimable_total_fds{total_fds - static_cast<int64_t>(default_zmq_max_connections - min_zmq_connections)};
+    if (available_fds < non_reclaimable_total_fds) {
         // If the user is requesting extra HTTP connections, abort. They need to change that.
         if (user_rpc_max_connections > DEFAULT_MAX_HTTP_CONNECTIONS) {
             return InitError(strprintf(_("Not enough file descriptors available. "
@@ -1161,7 +1160,17 @@ bool AppInitParameterInteraction(const ArgsManager& args)
     }
 
     // Trim requested connection counts, to fit into system limitations
-    num_p2p_max_connections = std::min(available_fds - min_required_fds, user_p2p_max_connections);
+    num_zmq_max_connections = default_zmq_max_connections;
+    const int64_t connection_pool_fds{available_fds - min_required_fds + static_cast<int64_t>(min_zmq_connections)};
+    if (zmq_addresses > 0 && connection_pool_fds < int64_t{user_p2p_max_connections} + static_cast<int64_t>(num_zmq_max_connections)) {
+        const int64_t zmq_room{std::max(connection_pool_fds - user_p2p_max_connections, connection_pool_fds / 4)};
+        num_zmq_max_connections = std::min(num_zmq_max_connections, static_cast<size_t>(std::max<int64_t>(min_zmq_connections, zmq_room)));
+        if (num_zmq_max_connections < default_zmq_max_connections) {
+            InitWarning(Untranslated(strprintf("Reducing ZMQ max connections from %u to %u, because of system limitations.",
+                                               default_zmq_max_connections, num_zmq_max_connections)));
+        }
+    }
+    num_p2p_max_connections = static_cast<int>(std::min<int64_t>(connection_pool_fds - static_cast<int64_t>(num_zmq_max_connections), user_p2p_max_connections));
 
     if (num_p2p_max_connections < user_p2p_max_connections)
         InitWarning(strprintf(_("Reducing -maxconnections from %d to %d, because of system limitations."), user_p2p_max_connections, num_p2p_max_connections));
@@ -1335,11 +1344,6 @@ bool CheckHostPortOptions(const ArgsManager& args) {
         {"-rpcbind",         false,               false},
         {"-torcontrol",      false,               false},
         {"-whitebind",       false,               false},
-        {"-zmqpubhashblock", true,                false},
-        {"-zmqpubhashtx",    true,                false},
-        {"-zmqpubrawblock",  true,                false},
-        {"-zmqpubrawtx",     true,                false},
-        {"-zmqpubsequence",  true,                false},
     }) {
         for (const std::string& param_value : args.GetArgs(param_name)) {
             const std::string param_value_hostport{
@@ -1624,9 +1628,7 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     for (const auto& client : node.chain_clients) {
         client->registerRpcs();
     }
-#ifdef ENABLE_ZMQ
     RegisterZMQRPCCommands(tableRPC);
-#endif
 
     // Check port numbers
     if (!CheckHostPortOptions(args)) return false;
@@ -1901,7 +1903,6 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
             return InitError(ResolveErrMsg("externalip", strAddr));
     }
 
-#ifdef ENABLE_ZMQ
     g_zmq_notification_interface = CZMQNotificationInterface::Create(
         [&chainman = node.chainman](std::vector<std::byte>& block, const CBlockIndex& index) {
             assert(chainman);
@@ -1910,12 +1911,12 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
                 return true;
             }
             return false;
-        });
+        },
+        num_zmq_max_connections);
 
     if (g_zmq_notification_interface) {
         validation_signals.RegisterValidationInterface(g_zmq_notification_interface.get());
     }
-#endif
 
     // ********************************************************* Step 7: load block chain
 

@@ -90,9 +90,7 @@ target_link_libraries(bitcoin_consensus
     secp256k1
 )
 
-if(WITH_ZMQ)
-  add_subdirectory(zmq)
-endif()
+add_subdirectory(zmq)
 
 # Home for common functionality shared by different executables and libraries.
 # Similar to `bitcoin_util` library, but higher-level.
@@ -295,7 +293,7 @@ target_link_libraries(bitcoin_node
     core_interface
     bitcoin_common
     bitcoin_util
-    $<TARGET_NAME_IF_EXISTS:bitcoin_zmq>
+    bitcoin_zmq
     leveldb
     minisketch
     univalue

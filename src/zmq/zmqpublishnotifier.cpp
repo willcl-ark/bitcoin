@@ -6,203 +6,62 @@
 
 #include <chain.h>
 #include <crypto/common.h>
-#include <netaddress.h>
-#include <netbase.h>
 #include <primitives/transaction.h>
-#include <serialize.h>
 #include <streams.h>
 #include <uint256.h>
 #include <util/check.h>
+#include <util/expected.h>
 #include <util/log.h>
-#include <zmq/zmqutil.h>
+#include <zmq/zmqserver.h>
 
-#include <zmq.h>
-
-#include <cstdarg>
+#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
-#include <map>
 #include <optional>
+#include <span>
 #include <string>
-#include <utility>
+#include <string_view>
 #include <vector>
 
-static std::multimap<std::string, CZMQAbstractPublishNotifier*> mapPublishNotifiers;
+static constexpr std::string_view MSG_HASHBLOCK{"hashblock"};
+static constexpr std::string_view MSG_HASHTX{"hashtx"};
+static constexpr std::string_view MSG_RAWBLOCK{"rawblock"};
+static constexpr std::string_view MSG_RAWTX{"rawtx"};
+static constexpr std::string_view MSG_SEQUENCE{"sequence"};
 
-static const char *MSG_HASHBLOCK = "hashblock";
-static const char *MSG_HASHTX    = "hashtx";
-static const char *MSG_RAWBLOCK  = "rawblock";
-static const char *MSG_RAWTX     = "rawtx";
-static const char *MSG_SEQUENCE  = "sequence";
-
-// Internal function to send multipart message
-static int zmq_send_multipart(void *sock, const void* data, size_t size, ...)
+bool CZMQAbstractPublishNotifier::Initialize(zmq::ZmqServer& server)
 {
-    va_list args;
-    va_start(args, size);
+    Assert(!m_server);
+    Assert(!m_endpoint);
 
-    while (1)
-    {
-        zmq_msg_t msg;
+    LogDebug(BCLog::ZMQ, "Outbound message high water mark for %s at %s is %d\n", type, address, outbound_message_high_water_mark);
 
-        int rc = zmq_msg_init_size(&msg, size);
-        if (rc != 0)
-        {
-            zmqError("Unable to initialize ZMQ msg");
-            va_end(args);
-            return -1;
-        }
-
-        void *buf = zmq_msg_data(&msg);
-        memcpy(buf, data, size);
-
-        data = va_arg(args, const void*);
-
-        rc = zmq_msg_send(&msg, sock, data ? ZMQ_SNDMORE : 0);
-        if (rc == -1)
-        {
-            zmqError("Unable to send ZMQ msg");
-            zmq_msg_close(&msg);
-            va_end(args);
-            return -1;
-        }
-
-        zmq_msg_close(&msg);
-
-        if (!data)
-            break;
-
-        size = va_arg(args, size_t);
+    auto res{server.Bind(address)};
+    if (!res) {
+        LogWarning("Failed to bind ZMQ address %s: %s\n", address, res.error());
+        return false;
     }
-    va_end(args);
-    return 0;
-}
 
-static bool IsZMQAddressIPV6(const std::string &zmq_address)
-{
-    const std::string tcp_prefix = "tcp://";
-    const size_t tcp_index = zmq_address.rfind(tcp_prefix);
-    const size_t colon_index = zmq_address.rfind(':');
-    if (tcp_index == 0 && colon_index != std::string::npos) {
-        const std::string ip = zmq_address.substr(tcp_prefix.length(), colon_index - tcp_prefix.length());
-        const std::optional<CNetAddr> addr{LookupHost(ip, false)};
-        if (addr.has_value() && addr.value().IsIPv6()) return true;
-    }
-    return false;
-}
-
-bool CZMQAbstractPublishNotifier::Initialize(void *pcontext)
-{
-    assert(!psocket);
-
-    // check if address is being used by other publish notifier
-    std::multimap<std::string, CZMQAbstractPublishNotifier*>::iterator i = mapPublishNotifiers.find(address);
-
-    if (i==mapPublishNotifiers.end())
-    {
-        psocket = zmq_socket(pcontext, ZMQ_PUB);
-        if (!psocket)
-        {
-            zmqError("Failed to create socket");
-            return false;
-        }
-
-        LogDebug(BCLog::ZMQ, "Outbound message high water mark for %s at %s is %d\n", type, address, outbound_message_high_water_mark);
-
-        int rc = zmq_setsockopt(psocket, ZMQ_SNDHWM, &outbound_message_high_water_mark, sizeof(outbound_message_high_water_mark));
-        if (rc != 0)
-        {
-            zmqError("Failed to set outbound message high water mark");
-            zmq_close(psocket);
-            return false;
-        }
-
-        const int so_keepalive_option {1};
-        rc = zmq_setsockopt(psocket, ZMQ_TCP_KEEPALIVE, &so_keepalive_option, sizeof(so_keepalive_option));
-        if (rc != 0) {
-            zmqError("Failed to set SO_KEEPALIVE");
-            zmq_close(psocket);
-            return false;
-        }
-
-        // On some systems (e.g. OpenBSD) the ZMQ_IPV6 must not be enabled, if the address to bind isn't IPv6
-        const int enable_ipv6 { IsZMQAddressIPV6(address) ? 1 : 0};
-        rc = zmq_setsockopt(psocket, ZMQ_IPV6, &enable_ipv6, sizeof(enable_ipv6));
-        if (rc != 0) {
-            zmqError("Failed to set ZMQ_IPV6");
-            zmq_close(psocket);
-            return false;
-        }
-
-        rc = zmq_bind(psocket, address.c_str());
-        if (rc != 0)
-        {
-            zmqError("Failed to bind address");
-            zmq_close(psocket);
-            return false;
-        }
-
-        // register this notifier for the address, so it can be reused for other publish notifier
-        mapPublishNotifiers.insert(std::make_pair(address, this));
-        return true;
-    }
-    else
-    {
-        LogDebug(BCLog::ZMQ, "Reusing socket for address %s\n", address);
-        LogDebug(BCLog::ZMQ, "Outbound message high water mark for %s at %s is %d\n", type, address, outbound_message_high_water_mark);
-
-        psocket = i->second->psocket;
-        mapPublishNotifiers.insert(std::make_pair(address, this));
-
-        return true;
-    }
+    m_server = &server;
+    m_endpoint = *res;
+    return true;
 }
 
 void CZMQAbstractPublishNotifier::Shutdown()
 {
-    // Early return if Initialize was not called
-    if (!psocket) return;
-
-    int count = mapPublishNotifiers.count(address);
-
-    // remove this notifier from the list of publishers using this address
-    typedef std::multimap<std::string, CZMQAbstractPublishNotifier*>::iterator iterator;
-    std::pair<iterator, iterator> iterpair = mapPublishNotifiers.equal_range(address);
-
-    for (iterator it = iterpair.first; it != iterpair.second; ++it)
-    {
-        if (it->second==this)
-        {
-            mapPublishNotifiers.erase(it);
-            break;
-        }
-    }
-
-    if (count == 1)
-    {
-        LogDebug(BCLog::ZMQ, "Close socket at address %s\n", address);
-        int linger = 0;
-        zmq_setsockopt(psocket, ZMQ_LINGER, &linger, sizeof(linger));
-        zmq_close(psocket);
-    }
-
-    psocket = nullptr;
+    m_endpoint.reset();
+    m_server = nullptr;
 }
 
-bool CZMQAbstractPublishNotifier::SendZmqMessage(const char *command, const void* data, size_t size)
+bool CZMQAbstractPublishNotifier::SendZmqMessage(std::string_view command, std::span<const std::byte> data)
 {
-    assert(psocket);
+    Assert(m_server);
+    Assert(m_endpoint);
 
-    /* send three parts, command & data & a LE 4byte sequence number */
-    unsigned char msgseq[sizeof(uint32_t)];
-    WriteLE32(msgseq, nSequence);
-    int rc = zmq_send_multipart(psocket, command, strlen(command), data, size, msgseq, (size_t)sizeof(uint32_t), nullptr);
-    if (rc == -1)
-        return false;
+    m_server->Publish(*m_endpoint, command, data, nSequence, static_cast<size_t>(outbound_message_high_water_mark));
 
     /* increment memory only sequence number after sending */
-    nSequence++;
+    ++nSequence;
 
     return true;
 }
@@ -211,57 +70,71 @@ bool CZMQPublishHashBlockNotifier::NotifyBlock(const CBlockIndex *pindex)
 {
     uint256 hash = pindex->GetBlockHash();
     LogDebug(BCLog::ZMQ, "Publish hashblock %s to %s\n", hash.GetHex(), this->address);
-    uint8_t data[32];
-    for (unsigned int i = 0; i < 32; i++) {
-        data[31 - i] = hash.begin()[i];
+    std::array<std::byte, 32> data;
+    for (unsigned int i = 0; i < 32; ++i) {
+        data[31 - i] = std::byte{hash.begin()[i]};
     }
-    return SendZmqMessage(MSG_HASHBLOCK, data, 32);
+    return SendZmqMessage(MSG_HASHBLOCK, data);
 }
 
 bool CZMQPublishHashTransactionNotifier::NotifyTransaction(const CTransaction &transaction)
 {
     uint256 hash = transaction.GetHash().ToUint256();
     LogDebug(BCLog::ZMQ, "Publish hashtx %s to %s\n", hash.GetHex(), this->address);
-    uint8_t data[32];
-    for (unsigned int i = 0; i < 32; i++) {
-        data[31 - i] = hash.begin()[i];
+    std::array<std::byte, 32> data;
+    for (unsigned int i = 0; i < 32; ++i) {
+        data[31 - i] = std::byte{hash.begin()[i]};
     }
-    return SendZmqMessage(MSG_HASHTX, data, 32);
+    return SendZmqMessage(MSG_HASHTX, data);
 }
 
 bool CZMQPublishRawBlockNotifier::NotifyBlock(const CBlockIndex *pindex)
 {
     LogDebug(BCLog::ZMQ, "Publish rawblock %s to %s\n", pindex->GetBlockHash().GetHex(), this->address);
+    Assert(m_server);
+    Assert(m_endpoint);
+    if (!m_server->HasSubscriber(*m_endpoint, MSG_RAWBLOCK)) {
+        ++nSequence;
+        return true;
+    }
 
     std::vector<std::byte> block{};
     if (!m_get_block_by_index(block, *pindex)) {
-        zmqError("Can't read block from disk");
-        return false;
+        LogWarning("Error: Can't read block %s from disk for ZMQ rawblock\n", pindex->GetBlockHash().GetHex());
+        ++nSequence;
+        return true;
     }
 
-    return SendZmqMessage(MSG_RAWBLOCK, block.data(), block.size());
+    return SendZmqMessage(MSG_RAWBLOCK, block);
 }
 
 bool CZMQPublishRawTransactionNotifier::NotifyTransaction(const CTransaction &transaction)
 {
     uint256 hash = transaction.GetHash().ToUint256();
     LogDebug(BCLog::ZMQ, "Publish rawtx %s to %s\n", hash.GetHex(), this->address);
+    Assert(m_server);
+    Assert(m_endpoint);
+    if (!m_server->HasSubscriber(*m_endpoint, MSG_RAWTX)) {
+        ++nSequence;
+        return true;
+    }
+
     DataStream ss;
     ss << TX_WITH_WITNESS(transaction);
-    return SendZmqMessage(MSG_RAWTX, &(*ss.begin()), ss.size());
+    return SendZmqMessage(MSG_RAWTX, std::span{ss.data(), ss.size()});
 }
 
 // Helper function to send a 'sequence' topic message with the following structure:
 //    <32-byte hash> | <1-byte label> | <8-byte LE sequence> (optional)
 static bool SendSequenceMsg(CZMQAbstractPublishNotifier& notifier, uint256 hash, char label, std::optional<uint64_t> sequence = {})
 {
-    unsigned char data[sizeof(hash) + sizeof(label) + sizeof(uint64_t)];
+    std::array<std::byte, sizeof(hash) + sizeof(label) + sizeof(uint64_t)> data;
     for (unsigned int i = 0; i < sizeof(hash); ++i) {
-        data[sizeof(hash) - 1 - i] = hash.begin()[i];
+        data[sizeof(hash) - 1 - i] = std::byte{hash.begin()[i]};
     }
-    data[sizeof(hash)] = label;
-    if (sequence) WriteLE64(data + sizeof(hash) + sizeof(label), *sequence);
-    return notifier.SendZmqMessage(MSG_SEQUENCE, data, sequence ? sizeof(data) : sizeof(hash) + sizeof(label));
+    data[sizeof(hash)] = static_cast<std::byte>(label);
+    if (sequence) WriteLE64(data.data() + sizeof(hash) + sizeof(label), *sequence);
+    return notifier.SendZmqMessage(MSG_SEQUENCE, std::span{data}.first(sequence ? data.size() : sizeof(hash) + sizeof(label)));
 }
 
 bool CZMQPublishSequenceNotifier::NotifyBlockConnect(const CBlockIndex *pindex)

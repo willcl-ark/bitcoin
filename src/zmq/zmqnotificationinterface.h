@@ -13,10 +13,16 @@
 #include <functional>
 #include <list>
 #include <memory>
+#include <optional>
 #include <vector>
 
+class ArgsManager;
 class CBlockIndex;
 class CZMQAbstractNotifier;
+
+namespace zmq {
+class ZmqServer;
+} // namespace zmq
 
 class CZMQNotificationInterface final : public CValidationInterface
 {
@@ -25,10 +31,11 @@ public:
 
     std::list<const CZMQAbstractNotifier*> GetActiveNotifiers() const;
 
-    static std::unique_ptr<CZMQNotificationInterface> Create(std::function<bool(std::vector<std::byte>&, const CBlockIndex&)> get_block_by_index);
+    static size_t CountConfiguredEndpoints(const ArgsManager& args);
+    static std::unique_ptr<CZMQNotificationInterface> Create(std::function<bool(std::vector<std::byte>&, const CBlockIndex&)> get_block_by_index, std::optional<size_t> max_connections = std::nullopt);
 
 protected:
-    bool Initialize();
+    bool Initialize(size_t max_connections);
     void Shutdown();
 
     // CValidationInterface
@@ -41,7 +48,7 @@ protected:
 private:
     CZMQNotificationInterface();
 
-    void* pcontext{nullptr};
+    std::unique_ptr<zmq::ZmqServer> m_server;
     std::list<std::unique_ptr<CZMQAbstractNotifier>> notifiers;
 };
 
