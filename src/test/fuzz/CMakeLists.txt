@@ -142,6 +142,7 @@ add_executable(fuzz
   validation_load_mempool.cpp
   vecdeque.cpp
   versionbits.cpp
+  zmtp.cpp
 )
 
 if(ENABLE_IPC)
@@ -157,6 +158,7 @@ target_link_libraries(fuzz
   bitcoin_cli
   bitcoin_common
   bitcoin_util
+  bitcoin_zmq
   minisketch
   leveldb
   univalue
