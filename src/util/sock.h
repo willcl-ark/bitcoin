@@ -138,6 +138,12 @@ public:
     [[nodiscard]] virtual bool SetNonBlocking() const;
 
     /**
+     * Set the close-on-exec flag (FD_CLOEXEC) on the socket on POSIX systems.
+     * @return true if set successfully (or on platforms without FD_CLOEXEC)
+     */
+    [[nodiscard]] virtual bool SetCloseOnExec() const;
+
+    /**
      * Check if the underlying socket can be used for `select(2)` (or the `Wait()` method).
      * @return true if selectable
      */

@@ -215,6 +215,8 @@ public:
 
     bool SetNonBlocking() const override;
 
+    bool SetCloseOnExec() const override { return true; }
+
     bool IsSelectable() const override;
 
     bool Wait(std::chrono::milliseconds timeout, Event requested, Event* occurred = nullptr) const override;

@@ -129,6 +129,23 @@ bool Sock::SetNonBlocking() const
     return true;
 }
 
+bool Sock::SetCloseOnExec() const
+{
+#ifndef WIN32
+    // Prevent child processes (e.g. -blocknotify) from inheriting this socket.
+    // We should probably apply atomic SOCK_CLOEXEC / accept4 to HTTP and P2P sockets too.
+    if (m_socket == INVALID_SOCKET) return true;
+    const int flags{fcntl(m_socket, F_GETFD, 0)};
+    if (flags == SOCKET_ERROR) {
+        return false;
+    }
+    if (fcntl(m_socket, F_SETFD, flags | FD_CLOEXEC) == SOCKET_ERROR) {
+        return false;
+    }
+#endif
+    return true;
+}
+
 bool Sock::IsSelectable() const
 {
 #if defined(USE_POLL) || defined(WIN32)
