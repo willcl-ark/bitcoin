@@ -30,6 +30,8 @@
 #include <kernel/warning.h>
 #include <logging/timer.h>
 #include <node/blockstorage.h>
+#include <node/blockstore_machine.h>
+#include <node/durability_machine.h>
 #include <node/utxo_snapshot.h>
 #include <policy/ephemeral_policy.h>
 #include <policy/policy.h>
@@ -87,9 +89,25 @@ using kernel::Notifications;
 using fsbridge::FopenFn;
 using node::BlockManager;
 using node::BlockMap;
+using node::BlockStoreEvent;
+using node::BlockStoreStateOf;
 using node::CBlockIndexHeightOnlyComparator;
 using node::CBlockIndexWorkComparator;
 using node::SnapshotMetadata;
+
+/**
+ * Check one transition of the block storage machine at the site that made it:
+ * the block was in state `before` relative to `chain`, `event` happened, and
+ * the block index must now hold the state the machine's table names.
+ */
+static void CheckBlockStoreTransition(std::optional<node::BlockStoreState> before, BlockStoreEvent event, const CBlockIndex& block, const CChain& chain) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+{
+    // A block the machine has no state for (a block of the chain marked failed, see CheckBlockIndex()) has
+    // no transition to check.
+    if (!before) return;
+    const auto after{BlockStoreStateOf(block, chain)};
+    Assume(after && node::BLOCK_STORE_TABLE.Allows(*before, event, *after));
+}
 
 /** Time window to wait between writing blocks/block index and chainstate to disk.
  *  Randomize writing time inside the window to prevent a situation where the
@@ -1975,14 +1993,22 @@ void Chainstate::InvalidChainFound(CBlockIndex* pindexNew)
     CheckForkWarningConditions();
 }
 
+void Chainstate::MarkBlockFailed(CBlockIndex& block)
+{
+    AssertLockHeld(cs_main);
+    const auto before{BlockStoreStateOf(block, m_chain)};
+    block.nStatus |= BLOCK_FAILED_VALID;
+    CheckBlockStoreTransition(before, BlockStoreEvent::Fail, block, m_chain);
+    m_blockman.m_dirty_blockindex.insert(&block);
+}
+
 // Same as InvalidChainFound, above, except not called directly from InvalidateBlock,
 // which does its own setBlockIndexCandidates management.
 void Chainstate::InvalidBlockFound(CBlockIndex* pindex, const BlockValidationState& state)
 {
     AssertLockHeld(cs_main);
     if (state.GetResult() != BlockValidationResult::BLOCK_MUTATED) {
-        pindex->nStatus |= BLOCK_FAILED_VALID;
-        m_blockman.m_dirty_blockindex.insert(pindex);
+        MarkBlockFailed(*pindex);
         setBlockIndexCandidates.erase(pindex);
         InvalidChainFound(pindex);
     }
@@ -2844,6 +2870,13 @@ bool Chainstate::FlushStateToDisk(
             LogDebug(BCLog::COINDB, "Writing chainstate to disk: flush mode=%s, prune=%d, large=%d, critical=%d, periodic=%d",
                      FlushStateModeNames[size_t(mode)], fFlushForPrune, fCacheLarge, fCacheCritical, fPeriodicWrite);
 
+            // The order of the write-out, see node::FlushPhase. Each step is announced before it runs.
+            node::FlushPhase phase{node::FlushPhase::Start};
+            const auto step{[&phase](node::FlushStep next_step) {
+                const auto next{node::FLUSH_TABLE.Next(phase, next_step)};
+                if (Assume(next)) phase = *next;
+            }};
+
             // Ensure we can write block index
             if (!CheckDiskSpace(m_blockman.m_opts.blocks_dir)) {
                 return FatalError(m_chainman.GetNotifications(), state, _("Disk space is too low!"));
@@ -2851,9 +2884,12 @@ bool Chainstate::FlushStateToDisk(
             {
                 LOG_TIME_MILLIS_WITH_CATEGORY("write block and undo data to disk", BCLog::BENCH);
 
-                // First make sure all block and undo data is flushed to disk.
-                if (!m_blockman.FlushChainstateBlockFile(m_chain.Height())) {
-                    // FlushChainstateBlockFile() already reported the specific error through flushError()
+                // First make sure all block and undo data is flushed to disk: every file written
+                // to since its last sync (this chainstate's, an undo file whose block file was
+                // left behind, the other chainstate's file).
+                step(node::FlushStep::SyncFiles);
+                if (!m_blockman.SyncWrittenFiles()) {
+                    // The specific error was already reported through flushError()
                     return state.Error("Failed to flush block or undo file");
                 }
             }
@@ -2862,12 +2898,14 @@ bool Chainstate::FlushStateToDisk(
             {
                 LOG_TIME_MILLIS_WITH_CATEGORY("write block index to disk", BCLog::BENCH);
 
+                step(node::FlushStep::WriteIndex);
                 m_blockman.WriteBlockIndexDB();
             }
             // Finally remove any pruned files
             if (fFlushForPrune) {
                 LOG_TIME_MILLIS_WITH_CATEGORY("unlink pruned files", BCLog::BENCH);
 
+                step(node::FlushStep::Unlink);
                 m_blockman.UnlinkPrunedFiles(setFilesToPrune);
             }
 
@@ -2881,6 +2919,7 @@ bool Chainstate::FlushStateToDisk(
                     return FatalError(m_chainman.GetNotifications(), state, _("Disk space is too low!"));
                 }
                 // Flush the chainstate (which may refer to block index entries).
+                step(node::FlushStep::WriteCoins);
                 empty_cache ? CoinsTip().Flush() : CoinsTip().Sync();
                 m_last_flushed_block = m_blockman.LookupBlockIndex(CoinsTip().GetBestBlock());
                 full_flush_completed = true;
@@ -3065,7 +3104,9 @@ bool Chainstate::DisconnectTip(BlockValidationState& state, DisconnectedBlockTra
         }
     }
 
+    const auto store_before{BlockStoreStateOf(*pindexDelete, m_chain)};
     m_chain.SetTip(*pindexDelete->pprev);
+    CheckBlockStoreTransition(store_before, BlockStoreEvent::Disconnect, *pindexDelete, m_chain);
     m_chainman.UpdateIBDStatus();
 
     UpdateTip(pindexDelete->pprev);
@@ -3162,7 +3203,9 @@ bool Chainstate::ConnectTip(
         disconnectpool.removeForBlock(block_to_connect->vtx);
     }
     // Update m_chain & related variables.
+    const auto store_before{BlockStoreStateOf(*pindexNew, m_chain)};
     m_chain.SetTip(*pindexNew);
+    CheckBlockStoreTransition(store_before, BlockStoreEvent::Connect, *pindexNew, m_chain);
     m_chainman.UpdateIBDStatus();
     // Not fired while IBD is active. removeForBlock() above still runs.
     if (m_mempool && m_chainman.m_options.signals && !m_chainman.IsInitialBlockDownload()) {
@@ -3683,8 +3726,7 @@ bool Chainstate::InvalidateBlock(BlockValidationState& state, CBlockIndex* const
         // and be left unable to start as they have no tip candidates (as there
         // are no blocks that meet the "have data and are not invalid per
         // nStatus" criteria for inclusion in setBlockIndexCandidates).
-        disconnected_tip->nStatus |= BLOCK_FAILED_VALID;
-        m_blockman.m_dirty_blockindex.insert(disconnected_tip);
+        MarkBlockFailed(*disconnected_tip);
         setBlockIndexCandidates.erase(disconnected_tip);
         setBlockIndexCandidates.insert(new_tip);
 
@@ -3703,8 +3745,7 @@ bool Chainstate::InvalidateBlock(BlockValidationState& state, CBlockIndex* const
             CBlockIndex* candidate{candidate_it->second};
             if (candidate->GetAncestor(disconnected_tip->nHeight) == disconnected_tip) {
                 // Children of failed blocks are marked as BLOCK_FAILED_VALID.
-                candidate->nStatus |= BLOCK_FAILED_VALID;
-                m_blockman.m_dirty_blockindex.insert(candidate);
+                MarkBlockFailed(*candidate);
                 // If invalidated, the block is irrelevant for setBlockIndexCandidates
                 // and for m_best_header and can be removed from the cache.
                 candidate_it = highpow_outofchain_headers.erase(candidate_it);
@@ -3739,8 +3780,7 @@ bool Chainstate::InvalidateBlock(BlockValidationState& state, CBlockIndex* const
 
         // Mark pindex as invalid if it never was in the main chain
         if (!pindex_was_in_chain && !(pindex->nStatus & BLOCK_FAILED_VALID)) {
-            pindex->nStatus |= BLOCK_FAILED_VALID;
-            m_blockman.m_dirty_blockindex.insert(pindex);
+            MarkBlockFailed(*pindex);
             setBlockIndexCandidates.erase(pindex);
         }
 
@@ -3789,8 +3829,7 @@ void Chainstate::SetBlockFailureFlags(CBlockIndex* invalid_block)
 
     for (auto& [_, block_index] : m_blockman.m_block_index) {
         if (invalid_block != &block_index && block_index.GetAncestor(invalid_block->nHeight) == invalid_block) {
-            block_index.nStatus |= BLOCK_FAILED_VALID;
-            m_blockman.m_dirty_blockindex.insert(&block_index);
+            MarkBlockFailed(block_index);
         }
     }
 }
@@ -3803,7 +3842,9 @@ void Chainstate::ResetBlockFailureFlags(CBlockIndex *pindex) {
     // Remove the invalidity flag from this block and all its descendants and ancestors.
     for (auto& [_, block_index] : m_blockman.m_block_index) {
         if ((block_index.nStatus & BLOCK_FAILED_VALID) && (block_index.GetAncestor(nHeight) == pindex || pindex->GetAncestor(block_index.nHeight) == &block_index)) {
+            const auto before{BlockStoreStateOf(block_index, m_chain)};
             block_index.nStatus &= ~BLOCK_FAILED_VALID;
+            CheckBlockStoreTransition(before, BlockStoreEvent::Reconsider, block_index, m_chain);
             m_blockman.m_dirty_blockindex.insert(&block_index);
             if (block_index.IsValid(BLOCK_VALID_TRANSACTIONS) && block_index.HaveNumChainTxs() && setBlockIndexCandidates.value_comp()(m_chain.Tip(), &block_index)) {
                 setBlockIndexCandidates.insert(&block_index);
@@ -3865,10 +3906,16 @@ void ChainstateManager::ReceivedBlockTransactions(const CBlock& block, CBlockInd
             pindexNew->nHeight, pindexNew->m_chain_tx_count, prev_tx_sum(*pindexNew), CLIENT_NAME, FormatFullVersion(), CLIENT_BUGREPORT);
         pindexNew->m_chain_tx_count = 0;
     }
+    // The block has one state per chainstate; its data arriving is a transition in each.
+    std::vector<std::optional<node::BlockStoreState>> store_before;
+    for (const auto& cs : m_chainstates) store_before.push_back(BlockStoreStateOf(*pindexNew, cs->m_chain));
     pindexNew->nFile = pos.nFile;
     pindexNew->nDataPos = pos.nPos;
     pindexNew->nUndoPos = 0;
     pindexNew->nStatus |= BLOCK_HAVE_DATA;
+    for (size_t i{0}; i < m_chainstates.size(); ++i) {
+        CheckBlockStoreTransition(store_before[i], BlockStoreEvent::DataStored, *pindexNew, m_chainstates[i]->m_chain);
+    }
     if (DeploymentActiveAt(*pindexNew, *this, Consensus::DEPLOYMENT_SEGWIT)) {
         pindexNew->nStatus |= BLOCK_OPT_WITNESS;
     }
@@ -5346,6 +5393,11 @@ void ChainstateManager::CheckBlockIndex() const
             if (pindex->nStatus & BLOCK_HAVE_DATA) assert(pindex->nTx > 0);
         }
         if (pindex->nStatus & BLOCK_HAVE_UNDO) assert(pindex->nStatus & BLOCK_HAVE_DATA);
+        // The block storage machine has a state for the block relative to every chain but one:
+        // a block in a chain that is marked failed. Not checked here, because a crash between
+        // the index write and the coins write of an invalidateblock, or invalidating below a
+        // snapshot base while the other chainstate still holds the block, leaves such a block;
+        // its transitions are not checked either (CheckBlockStoreTransition()).
         if (snap_base && snap_base->GetAncestor(pindex->nHeight) == pindex) {
             // Assumed-valid blocks should connect to the main chain.
             assert((pindex->nStatus & BLOCK_VALID_MASK) >= BLOCK_VALID_TREE);
@@ -6115,7 +6167,14 @@ SnapshotCompletionResult ChainstateManager::MaybeValidateSnapshot(Chainstate& va
     };
 
     CCoinsViewDB& validated_coins_db = validated_cs.CoinsDB();
-    validated_cs.ForceFlushStateToDisk();
+    // The hash is taken of the coins on disk: were they not all written, a valid snapshot would be judged
+    // against an older set and discarded. A write that failed (now, or a sync that failed earlier and keeps every
+    // later write from landing) is no verdict on the snapshot.
+    if (BlockValidationState flush_state; !validated_cs.FlushStateToDisk(flush_state, FlushStateMode::FORCE_FLUSH)) {
+        LogWarning("[snapshot] the validated chainstate could not be written (%s); the snapshot is not judged",
+                   flush_state.ToString());
+        return SnapshotCompletionResult::STATS_FAILED;
+    }
 
     const auto& maybe_au_data = m_options.chainparams.AssumeutxoForHeight(validated_cs.m_chain.Height());
     if (!maybe_au_data) {
