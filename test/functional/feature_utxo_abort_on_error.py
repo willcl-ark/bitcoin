@@ -17,7 +17,7 @@ network's best chain.
 """
 
 try:
-    import plyvel  # type: ignore[import]
+    import plyvel
 except ImportError:
     plyvel = None
 
@@ -71,6 +71,7 @@ class UTXOAbortOnErrorTest(BitcoinTestFramework):
         chainstate_path = str(node0.chain_path / "chainstate")
 
         # Update entry to mimic an incompatible serialization format
+        assert plyvel is not None
         with plyvel.DB(chainstate_path, create_if_missing=False, compression=None) as db:
             existing_value = db.get(coin_key)
             assert existing_value is not None, f"UTXO {coinbase_txid}:0 not found in db"
