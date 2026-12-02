@@ -314,10 +314,10 @@ class P2PConnection(asyncio.Protocol):
 
     # Socket read methods
 
-    def data_received(self, t):
+    def data_received(self, data):
         """asyncio callback when data is read from the socket."""
-        if len(t) > 0:
-            self.recvbuf += t
+        if len(data) > 0:
+            self.recvbuf += data
             if self.supports_v2_p2p and not self.v2_state.tried_v2_handshake:
                 self._on_data_v2_handshake()
             else:
@@ -385,11 +385,22 @@ class P2PConnection(asyncio.Protocol):
                 logger.exception(f"Error reading message: {repr(e)}")
             raise
 
+    def on_open(self):
+        pass
+
+    def on_close(self):
+        pass
+
     def on_message(self, message):
         """Callback for processing a P2P payload. Must be overridden by derived class."""
         raise NotImplementedError
 
     # Socket write methods
+
+    def send_version(self):
+        if self.on_connection_send_msg:
+            self.send_without_ping(self.on_connection_send_msg)
+            self.on_connection_send_msg = None  # Never used again
 
     def send_without_ping(self, message, is_decoy=False):
         """Send a P2P message over the socket.
@@ -502,8 +513,8 @@ class P2PInterface(P2PConnection):
         vt.addrFrom.port = 0
         self.on_connection_send_msg = vt  # Will be sent in connection_made callback
 
-    def peer_connect(self, *, services=P2P_SERVICES, send_version, **kwargs):
-        create_conn = super().peer_connect(**kwargs)
+    def peer_connect(self, *args, services=P2P_SERVICES, send_version=True, **kwargs):
+        create_conn = super().peer_connect(*args, **kwargs)
 
         if send_version:
             self.peer_connect_send_version(services)
@@ -536,12 +547,6 @@ class P2PInterface(P2PConnection):
 
     # Callback methods. Can be overridden by subclasses in individual test
     # cases to provide custom message handling behaviour.
-
-    def on_open(self):
-        pass
-
-    def on_close(self):
-        pass
 
     def on_addr(self, message): pass
     def on_addrv2(self, message): pass
@@ -710,11 +715,6 @@ class P2PInterface(P2PConnection):
         self.wait_until(test_function, timeout=timeout)
 
     # Message sending helper functions
-
-    def send_version(self):
-        if self.on_connection_send_msg:
-            self.send_without_ping(self.on_connection_send_msg)
-            self.on_connection_send_msg = None  # Never used again
 
     def send_and_ping(self, message, *, timeout=60):
         self.send_without_ping(message)

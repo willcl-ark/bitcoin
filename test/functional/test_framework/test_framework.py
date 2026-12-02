@@ -903,7 +903,7 @@ class BitcoinTestFramework(metaclass=BitcoinTestMetaClass):
 
         # Format logs the same as bitcoind's debug.log with microprecision (so log files can be concatenated and sorted)
         class MicrosecondFormatter(logging.Formatter):
-            def formatTime(self, record, _=None):
+            def formatTime(self, record, datefmt=None):
                 dt = datetime.fromtimestamp(record.created, timezone.utc)
                 return dt.strftime('%Y-%m-%dT%H:%M:%S.%f')
 
