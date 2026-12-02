@@ -1772,8 +1772,7 @@ class TaprootTest(BitcoinTestFramework):
         self.block_submit(self.nodes[0], txn, "Crediting txn", None, sigops_weight=10, accept=True)
 
         # scriptPubKey computation
-        tests = {"version": 1}
-        spk_tests = tests.setdefault("scriptPubKey", [])
+        spk_tests = []
         for i, tap in enumerate(taps):
             test_case = {}
             given = test_case.setdefault("given", {})
@@ -1831,7 +1830,6 @@ class TaprootTest(BitcoinTestFramework):
             "hashSequences": BIP341_sha_sequences(tx),
             "hashOutputs": BIP341_sha_outputs(tx)
         }
-        keypath_tests = tests.setdefault("keyPathSpending", [])
         tx_test = {}
         global_given = tx_test.setdefault("given", {})
         global_given['rawUnsignedTx'] = tx.serialize().hex()
@@ -1878,12 +1876,12 @@ class TaprootTest(BitcoinTestFramework):
             tx.wit.vtxinwit[i].scriptWitness.stack = flatten(get(ctx, "witness"))
         aux = tx_test.setdefault("auxiliary", {})
         aux['fullySignedTx'] = tx.serialize().hex()
-        keypath_tests.append(tx_test)
         assert_equal(hashlib.sha256(tx.serialize()).hexdigest(), "24bab662cb55a7f3bae29b559f651674c62bcc1cd442d44715c0133939107b38")
         # Mine the spending transaction
         self.block_submit(self.nodes[0], [tx], "Spending txn", None, sigops_weight=10000, accept=True, witness=True)
 
         if GEN_TEST_VECTORS:
+            tests = {"version": 1, "scriptPubKey": spk_tests, "keyPathSpending": [tx_test]}
             print(json.dumps(tests, indent=4, sort_keys=False))
 
     def run_test(self):
