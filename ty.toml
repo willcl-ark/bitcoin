@@ -10,6 +10,5 @@ allowed-unresolved-imports = ["bcc", "plyvel"]
 replace-imports-with-any = ["capnp"]
 
 [rules]
-invalid-argument-type = "ignore"
 missing-attribute = "ignore"
 missing-union-attribute = "ignore"

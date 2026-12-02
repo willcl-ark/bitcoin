@@ -8,10 +8,11 @@ Provides a way to track which RPC commands are exercised during
 testing.
 """
 
+from collections.abc import Callable
 import os
+from typing import Optional
 
 from .authproxy import AuthServiceProxy
-from typing import Optional
 
 REFERENCE_FILENAME = 'rpc_interface.txt'
 
@@ -86,7 +87,7 @@ def get_filename(dirname, n_node):
         dirname, "coverage.pid%s.node%s.txt" % (pid, str(n_node)))
 
 
-def write_all_rpc_commands(dirname: str, node: AuthServiceProxy) -> bool:
+def write_all_rpc_commands(dirname: str, get_help: Callable[[], str]) -> bool:
     """
     Write out a list of all RPC functions available in `bitcoin-cli` for
     coverage comparison. This will only happen once per coverage
@@ -94,7 +95,7 @@ def write_all_rpc_commands(dirname: str, node: AuthServiceProxy) -> bool:
 
     Args:
         dirname: temporary test dir
-        node: client
+        get_help: callable returning the output of the help RPC
 
     Returns:
         if the RPC interface file was written.
@@ -105,7 +106,7 @@ def write_all_rpc_commands(dirname: str, node: AuthServiceProxy) -> bool:
     if os.path.isfile(filename):
         return False
 
-    help_output = node.help().split('\n')
+    help_output = get_help().split('\n')
     commands = set()
 
     for line in help_output:

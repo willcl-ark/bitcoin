@@ -236,7 +236,7 @@ class BitcoinTestFramework(metaclass=BitcoinTestMetaClass):
         check_json_precision()
         export_env_build_path(self.config)
 
-        sanitizer_env = runpy.run_path(Path(self.config["environment"]["BUILDDIR"]) / "test" / "with_sanitizer_env.py", )["sanitizer_env"]
+        sanitizer_env = runpy.run_path(os.path.join(self.config["environment"]["BUILDDIR"], "test", "with_sanitizer_env.py"))["sanitizer_env"]
         for name, value in sanitizer_env().items():
             os.environ.setdefault(name, value)
 
@@ -512,7 +512,7 @@ class BitcoinTestFramework(metaclass=BitcoinTestMetaClass):
         node.wait_for_rpc_connection(wait_for_full_init=wait_for_full_init)
 
         if self.options.coveragedir is not None:
-            coverage.write_all_rpc_commands(self.options.coveragedir, node._rpc)
+            coverage.write_all_rpc_commands(self.options.coveragedir, node.help)
 
     def start_nodes(self, extra_args=None, *args, wait_for_full_init=True, **kwargs):
         """Start multiple bitcoinds"""
@@ -527,7 +527,7 @@ class BitcoinTestFramework(metaclass=BitcoinTestMetaClass):
 
         if self.options.coveragedir is not None:
             for node in self.nodes:
-                coverage.write_all_rpc_commands(self.options.coveragedir, node._rpc)
+                coverage.write_all_rpc_commands(self.options.coveragedir, node.help)
 
     def stop_node(self, i, expected_stderr='', wait=0):
         """Stop a bitcoind test node"""
