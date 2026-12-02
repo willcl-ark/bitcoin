@@ -1631,8 +1631,9 @@ class TaprootTest(BitcoinTestFramework):
                 expected_fail_msg = None if fail_input is None else input_utxos[fail_input].spender.err_msg
                 # Fill inputs/witnesses
                 for i in range(len(input_utxos)):
-                    tx.vin[i].scriptSig = input_data[i][i != fail_input][0]
-                    tx.wit.vtxinwit[i].scriptWitness.stack = input_data[i][i != fail_input][1]
+                    satisfaction = input_data[i][i != fail_input]
+                    assert satisfaction is not None
+                    tx.vin[i].scriptSig, tx.wit.vtxinwit[i].scriptWitness.stack = satisfaction
                 # Submit to mempool to check standardness
                 is_standard_tx = (
                     fail_input is None  # Must be valid to be standard
@@ -1819,7 +1820,9 @@ class TaprootTest(BitcoinTestFramework):
         hashtypes = [SIGHASH_SINGLE, SIGHASH_SINGLE|SIGHASH_ANYONECANPAY, SIGHASH_ALL, SIGHASH_ALL, SIGHASH_DEFAULT, SIGHASH_ALL, SIGHASH_NONE, SIGHASH_NONE|SIGHASH_ANYONECANPAY, SIGHASH_ALL|SIGHASH_ANYONECANPAY]
         for i, spk in enumerate(input_spks):
             tx.vin.append(CTxIn(spend_info[spk]['prevout'], CScript(), sequences[i]))
-            inputs.append(spend_info[spk]['utxo'])
+            utxo = spend_info[spk]['utxo']
+            assert isinstance(utxo, CTxOut)
+            inputs.append(utxo)
         tx.vout.append(CTxOut(1000000000, old_spks[1]))
         tx.vout.append(CTxOut(3410000000, pubs[98]))
         tx.nLockTime = 500000000

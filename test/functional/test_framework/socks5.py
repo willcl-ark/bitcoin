@@ -95,7 +95,7 @@ def forward_sockets(a, b, wakeup_socket, serv):
 class Socks5Configuration():
     """Proxy configuration."""
     def __init__(self):
-        self.addr = None # Bind address (must be set)
+        self.addr: str | tuple[str, int] | tuple[str, int, int, int]  # Unix, IPv4, or IPv6 bind address
         self.af = socket.AF_INET # Bind address family
         self.unauth = False  # Support unauthenticated
         self.auth = False  # Support authentication
@@ -139,6 +139,8 @@ class Socks5Connection():
 
     def handle(self):
         """Handle socks5 request according to RFC1928."""
+        wakeup_sockets = self.wakeup_socket_pair
+        assert wakeup_sockets is not None
         log_exception_prefix = "Socks5Connection.handle(): "
         try:
             proxy_client = format_sock(self.conn, local=False)
@@ -214,7 +216,7 @@ class Socks5Connection():
                         logger.debug(f"Serving connection to {requested_to}, will redirect it to "
                                     f"{dest['actual_to_addr']}:{dest['actual_to_port']} instead")
                         with socket.create_connection((dest["actual_to_addr"], dest["actual_to_port"])) as conn_to:
-                            forward_sockets(self.conn, conn_to, self.wakeup_socket_pair[1], self.serv)
+                            forward_sockets(self.conn, conn_to, wakeup_sockets[1], self.serv)
                             conn_to.close()
                     else:
                         logger.debug(f"Can't serve the connection to {requested_to}: the destinations factory returned None")
@@ -234,8 +236,7 @@ class Socks5Connection():
                 self.conn.close()
             else:
                 logger.debug("Keeping client connection alive")
-            s0 = self.wakeup_socket_pair[0]
-            s1 = self.wakeup_socket_pair[1]
+            s0, s1 = wakeup_sockets
             self.wakeup_socket_pair = None
             try:
                 s0.close()

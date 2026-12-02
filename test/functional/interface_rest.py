@@ -63,11 +63,11 @@ class RESTTest(BitcoinTestFramework):
             uri: str,
             http_method: str = 'GET',
             req_type: typing.Optional[ReqType] = ReqType.JSON,
-            body: str = '',
+            body: str | bytes = '',
             status: int = 200,
             ret_type: RetType = RetType.JSON,
             query_params: typing.Union[dict[str, typing.Any], str, None] = None,
-            ) -> typing.Union[http.client.HTTPResponse, bytes, str, None]:
+            ) -> typing.Any:
         rest_uri = '/rest' + uri
         if isinstance(req_type, ReqType):
             rest_uri += f'.{req_type.name.lower()}'
