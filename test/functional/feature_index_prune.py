@@ -52,8 +52,8 @@ class FeatureIndexPruneTest(BitcoinTestFramework):
                 list(rpc_threads.map(lambda n: n.submitblock(b), self.nodes))
         self.wait_for_index_sync(timeout=150)
 
-    def generate(self, node, num_blocks, sync_fun=None):
-        return super().generate(node, num_blocks, sync_fun=sync_fun or (lambda: self.linear_sync(node)))
+    def generate(self, generator, *args, sync_fun=None, **kwargs):
+        return super().generate(generator, *args, sync_fun=sync_fun or (lambda: self.linear_sync(generator)), **kwargs)
 
     def restart_without_indices(self):
         for i in range(3):

@@ -950,8 +950,8 @@ class P2PHeaderAndShortIDs:
 # block version 2)
 class P2PHeaderAndShortWitnessIDs(P2PHeaderAndShortIDs):
     __slots__ = ()
-    def serialize(self):
-        return super().serialize(with_witness=True)
+    def serialize(self, with_witness=True):
+        return super().serialize(with_witness=with_witness)
 
 # Calculate the BIP 152-compact blocks shortid for a given transaction hash
 def calculate_shortid(k0, k1, tx_hash):
