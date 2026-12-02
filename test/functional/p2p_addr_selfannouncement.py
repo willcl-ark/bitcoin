@@ -105,13 +105,14 @@ class AddrSelfAnnouncementTest(BitcoinTestFramework):
 
         netinfo = self.nodes[0].getnetworkinfo()
         port = netinfo["localaddresses"][0]["port"]
-        self.nodes[0].setmocktime(int(time.time()))
+        now = int(time.time())
+        self.nodes[0].setmocktime(now)
 
         expected = CAddress()
         expected.nServices = int(netinfo["localservices"], 16)
         expected.ip = IP_TO_ANNOUNCE
         expected.port = port
-        expected.time = self.nodes[0].mocktime
+        expected.time = now
 
         with self.nodes[0].assert_debug_log([f'Advertising address {IP_TO_ANNOUNCE}:{port}']):
             if outbound:
