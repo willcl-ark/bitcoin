@@ -1,0 +1,28 @@
+[src]
+include = ["test/functional/**/*.py", "contrib/devtools/**/*.py", "contrib/guix/**/*.py"]
+
+[environment]
+root = ["test/functional"]
+
+[analysis]
+allowed-unresolved-imports = ["bcc", "plyvel"]
+# pycapnp re-exports its public API from a compiled extension without stubs.
+replace-imports-with-any = ["capnp"]
+
+[rules]
+import-not-found = "ignore"
+incompatible-method-override = "ignore"
+invalid-argument-type = "ignore"
+invalid-assignment = "ignore"
+lost-keyword-for-regular-parameter = "ignore"
+missing-argument = "ignore"
+missing-attribute = "ignore"
+missing-union-attribute = "ignore"
+no-matching-overload = "ignore"
+not-callable = "ignore"
+not-iterable = "ignore"
+not-subscriptable = "ignore"
+possibly-missing-submodule = "ignore"
+redundant-condition = "ignore"
+unsupported-operator = "ignore"
+unused-type-ignore-comment = "ignore"
