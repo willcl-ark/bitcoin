@@ -329,6 +329,7 @@ class Socks5Server():
         self.thread.start()
 
     def stop(self):
+        assert self.thread is not None
         self.set_running(False)
         # connect to self to end run loop
         s = socket.socket(self.conf.af)

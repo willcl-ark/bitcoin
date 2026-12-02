@@ -51,6 +51,7 @@ class MockTorControlServer:
             self.thread.join(timeout=5)
 
     def _serve(self):
+        assert self.sock is not None
         while self.running:
             try:
                 self.conn, _ = self.sock.accept()
@@ -87,6 +88,10 @@ class MockTorControlServer:
     def send_raw(self, data):
         if self.conn:
             self.conn.sendall(data.encode('utf-8'))
+
+    def shutdown_write(self):
+        assert self.conn is not None
+        self.conn.shutdown(socket.SHUT_WR)
 
     def add_onion_keys(self):
         return [command.split()[1] for command in self.received_commands if command.startswith("ADD_ONION ")]
@@ -180,9 +185,9 @@ class TorControlTest(BitcoinTestFramework):
         mock_tor.service_id = None
         mock_tor.private_key = VALID_PRIVATE_KEY
         with self.nodes[0].assert_debug_log(["Error parsing ADD_ONION parameters:"], timeout=10):
-            mock_tor.conn.shutdown(socket.SHUT_WR)
+            mock_tor.shutdown_write()
             self.wait_until(lambda: len(mock_tor.add_onion_keys()) >= 2, timeout=10)
-        mock_tor.conn.shutdown(socket.SHUT_WR)
+        mock_tor.shutdown_write()
         self.wait_until(lambda: len(mock_tor.add_onion_keys()) >= 3, timeout=10)
         assert_equal(mock_tor.add_onion_keys()[2], "NEW:ED25519-V3")
 
@@ -326,7 +331,7 @@ class TorControlTest(BitcoinTestFramework):
         with self.expect_disconnect(True, mock_tor):
             # Reply before closing, like Tor does after a failed AUTHENTICATE
             mock_tor.send_raw("515 Authentication failed\r\n")
-            mock_tor.conn.shutdown(socket.SHUT_WR)
+            mock_tor.shutdown_write()
 
         mock_tor.stop()
 
@@ -362,7 +367,7 @@ class TorControlTest(BitcoinTestFramework):
         with self.nodes[0].assert_debug_log(["ADD_ONION returned an invalid service ID"], timeout=10):
             self.restart_with_mock(mock_tor)
         assert not key_path.exists()
-        mock_tor.conn.shutdown(socket.SHUT_WR)
+        mock_tor.shutdown_write()
         self.wait_until(lambda: len(mock_tor.add_onion_keys()) >= 2, timeout=10)
         assert_equal(mock_tor.add_onion_keys()[1], "NEW:ED25519-V3")
         mock_tor.stop()

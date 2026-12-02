@@ -318,8 +318,9 @@ if __name__ == '__main__':
     retval: int = 0
     for filename in sys.argv[1:]:
         binary = lief.parse(filename)
+        assert isinstance(binary, lief.Binary), f'{filename}: unsupported binary format'
 
-        etype = binary.format # type: ignore[union-attr]
+        etype = binary.format
 
         failed: list[str] = []
         for (name, func) in CHECKS[etype]:

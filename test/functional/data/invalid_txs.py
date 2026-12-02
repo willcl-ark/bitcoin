@@ -84,7 +84,10 @@ class BadTxTemplate:
     valid_in_block = False
 
     def __init__(self, *, spend_tx=None, spend_block=None):
-        self.spend_tx = spend_block.vtx[0] if spend_block else spend_tx
+        if spend_block:
+            spend_tx = spend_block.vtx[0]
+        assert spend_tx is not None
+        self.spend_tx = spend_tx
         self.spend_avail = sum(o.nValue for o in self.spend_tx.vout)
         self.valid_txin = CTxIn(COutPoint(self.spend_tx.txid_int, 0), b"", SEQUENCE_FINAL)
 

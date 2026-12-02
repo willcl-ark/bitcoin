@@ -22,6 +22,12 @@ MULTIPATH_TWO_RE = re.compile(r"<(\d+);(\d+)>")
 MUSIG_RE = re.compile(r"musig\((.*?)\)")
 PLACEHOLDER_RE = re.compile(r"\$\d")
 
+def origin_path(pubkey):
+    match = ORIGIN_PATH_RE.search(pubkey)
+    assert match is not None
+    return match.group(1)
+
+
 class WalletMuSigTest(BitcoinTestFramework):
     wallet_num = 0
     def set_test_params(self):
@@ -51,16 +57,20 @@ class WalletMuSigTest(BitcoinTestFramework):
                     desc = priv_desc["desc"]
                     if not desc.startswith("tr("):
                         continue
-                    privkey = PRIVKEY_RE.search(desc).group(1)
+                    privkey_match = PRIVKEY_RE.search(desc)
+                    assert privkey_match is not None
+                    privkey = privkey_match.group(1)
                     break
                 for pub_desc in wallet.listdescriptors()["descriptors"]:
                     desc = pub_desc["desc"]
                     if not desc.startswith("tr("):
                         continue
-                    pubkey = PUBKEY_RE.search(desc).group(1)
+                    pubkey_match = PUBKEY_RE.search(desc)
+                    assert pubkey_match is not None
+                    pubkey = pubkey_match.group(1)
                     # Since the pubkey is derived from the private key that we have, we need
                     # to extract and insert the origin path from the pubkey as well.
-                    privkey += ORIGIN_PATH_RE.search(pubkey).group(1)
+                    privkey += origin_path(pubkey)
                     break
                 keys.append((privkey, pubkey))
 
@@ -263,7 +273,7 @@ class WalletMuSigTest(BitcoinTestFramework):
         psbt_maps = [dec_psbt["inputs"][0]]
         if has_internal:
             psbt_maps.append(dec_psbt["outputs"][1])
-        origin_paths = {ORIGIN_PATH_RE.search(pub).group(1) for _, pub in keys}
+        origin_paths = {origin_path(pub) for _, pub in keys}
         for psbt_map in psbt_maps:
             part_pks = set()
             for agg in psbt_map["musig2_participant_pubkeys"]:

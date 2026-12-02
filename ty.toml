@@ -8,6 +8,3 @@ root = ["test/functional"]
 allowed-unresolved-imports = ["bcc", "plyvel"]
 # pycapnp re-exports its public API from a compiled extension without stubs.
 replace-imports-with-any = ["capnp"]
-
-[rules]
-missing-union-attribute = "ignore"
