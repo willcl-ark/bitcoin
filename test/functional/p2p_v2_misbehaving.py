@@ -112,7 +112,7 @@ class MisbehavingV2Peer(P2PInterface):
             self.v2_state = WrongGarbageState(initiating=True, net='regtest')
         elif self.test_type == TestType.SEND_NO_AAD:
             self.v2_state = NoAADState(initiating=True, net='regtest')
-        elif TestType.SEND_NON_EMPTY_VERSION_PACKET:
+        elif self.test_type == TestType.SEND_NON_EMPTY_VERSION_PACKET:
             self.v2_state = NonEmptyVersionPacketState(initiating=True, net='regtest')
         super().connection_made(transport)
 
