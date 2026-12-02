@@ -14,7 +14,7 @@ from test_framework.util import (
     JSONRPCException,
 )
 
-import http
+import http.client
 import subprocess
 
 
