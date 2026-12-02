@@ -148,9 +148,7 @@ class WalletGetHDKeyTest(BitcoinTestFramework):
         pub_multi_desc = descsum_create(f"wsh(multi(2,{within_wallet_xpub}/*,{outside_wallet_xpub}/*))")
         assert_equal(wallet.importdescriptors([{"desc": prv_multi_desc, "timestamp": "now"}])[0]["success"], True)
 
-        rpcs_req_resp = [[False, wallet.gethdkeys()], [True, wallet.gethdkeys(private=True)]]
-        for rpc_req_resp in rpcs_req_resp:
-            requested_private, hdkeys_response = rpc_req_resp
+        for requested_private, hdkeys_response in [(False, wallet.gethdkeys()), (True, wallet.gethdkeys(private=True))]:
             assert_equal(len(hdkeys_response), 2)
 
             for hdkeys_info in hdkeys_response:
@@ -161,7 +159,7 @@ class WalletGetHDKeyTest(BitcoinTestFramework):
                     else:
                         assert_equal("xprv" not in hdkeys_info, True)
                     assert_greater_than(len(hdkeys_info["descriptors"]), 1) # within wallet xpub by default is part of multiple descriptors
-                    found_desc = next((d for d in hdkeys_info["descriptors"] if d["desc"] == pub_multi_desc), None)
+                    found_desc = next(d for d in hdkeys_info["descriptors"] if d["desc"] == pub_multi_desc)
                 elif hdkeys_info["xpub"] == outside_wallet_xpub:
                     assert_equal(hdkeys_info["has_private"], False)
                     assert_equal("xprv" not in hdkeys_info, True)
