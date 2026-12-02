@@ -131,6 +131,8 @@ CNode* ConnmanTestMsg::ConnectNodePublic(PeerManager& peerman, const char* pszDe
     peerman.InitializeNode(*node, ServiceFlags(NODE_NETWORK | NODE_WITNESS));
     node->fSuccessfullyConnected = true;
     AddTestNode(*node);
+    // ConnectNode() already added a reference for m_nodes ownership.
+    node->Release();
     return node;
 }
 

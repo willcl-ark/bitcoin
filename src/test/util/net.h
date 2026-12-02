@@ -61,6 +61,7 @@ struct ConnmanTestMsg : public CConnman {
     void AddTestNode(CNode& node)
     {
         LOCK(m_nodes_mutex);
+        node.AddRef();
         m_nodes.push_back(&node);
 
         if (node.IsManualOrFullOutboundConn()) ++m_network_conn_counts[node.addr.GetNetwork()];
