@@ -163,4 +163,74 @@ BOOST_FIXTURE_TEST_CASE(test_addnode_getaddednodeinfo_and_connection_detection, 
     connman->ClearTestNodes();
 }
 
+BOOST_FIXTURE_TEST_CASE(inbound_connection_limit_enforced_on_accept, PeerTest)
+{
+    auto connman = std::make_unique<ConnmanTestMsg>(0x1337, 0x1337, *m_node.addrman, *m_node.netgroupman, Params());
+    auto peerman = PeerManager::make(*connman, *m_node.addrman, nullptr, *m_node.chainman, *m_node.mempool, *m_node.warnings, {});
+
+    // Use more inbound slots than SelectNodeToEvict() protects so an eviction candidate exists.
+    constexpr size_t inbound_slots{40};
+    CConnman::Options options;
+    options.m_max_automatic_connections = inbound_slots + MAX_OUTBOUND_FULL_RELAY_CONNECTIONS + MAX_BLOCK_RELAY_ONLY_CONNECTIONS + MAX_FEELER_CONNECTIONS;
+    options.m_msgproc = peerman.get();
+    connman->Init(options);
+
+    const auto accept_peer{[&](uint32_t host_ip) {
+        connman->CreateNodeFromAcceptedSocketPublic(std::make_unique<ZeroSock>(),
+                                                    NetPermissionFlags::None,
+                                                    CAddress{},
+                                                    CAddress{ip(htonl(host_ip)), NODE_NONE});
+    }};
+
+    for (size_t i{0}; i < inbound_slots; ++i) {
+        accept_peer(0x01010001 + static_cast<uint32_t>(i));
+    }
+    BOOST_CHECK_EQUAL(connman->GetNodeCount(ConnectionDirection::In), inbound_slots);
+
+    // Accepting past capacity must immediately remove the evicted peer from m_nodes
+    // rather than letting inbound connections accumulate past m_max_inbound.
+    for (size_t i{0}; i < 5; ++i) {
+        const uint32_t new_ip{0x02010001 + static_cast<uint32_t>(i)};
+        const CService new_addr{ip(htonl(new_ip))};
+        accept_peer(new_ip);
+        BOOST_CHECK_EQUAL(connman->GetNodeCount(ConnectionDirection::In), inbound_slots);
+        const auto nodes{connman->TestNodes()};
+        BOOST_CHECK(std::ranges::any_of(nodes, [&](const CNode* node) { return node->addr == new_addr; }));
+        BOOST_CHECK(std::ranges::none_of(nodes, [](const CNode* node) { return node->fDisconnect.load(); }));
+    }
+
+    // Peers already marked fDisconnect are not counted as occupying an inbound slot.
+    const auto nodes_before{connman->TestNodes()};
+    CNode* disconnecting_peer{nodes_before.back()};
+    const NodeId disconnecting_id{disconnecting_peer->GetId()};
+    std::vector<NodeId> active_ids;
+    for (const CNode* node : nodes_before) {
+        if (node->GetId() != disconnecting_id) {
+            active_ids.push_back(node->GetId());
+        }
+    }
+    disconnecting_peer->fDisconnect = true;
+
+    const CService replacement_addr{ip(htonl(0x03010001))};
+    accept_peer(0x03010001);
+    const auto nodes_after{connman->TestNodes()};
+    BOOST_CHECK_EQUAL(nodes_after.size(), inbound_slots + 1);
+    BOOST_CHECK(std::ranges::any_of(nodes_after, [&](const CNode* node) { return node->addr == replacement_addr; }));
+    for (const NodeId id : active_ids) {
+        const auto it{std::ranges::find_if(nodes_after, [&](const CNode* node) { return node->GetId() == id; })};
+        BOOST_REQUIRE(it != nodes_after.end());
+        BOOST_CHECK(!(*it)->fDisconnect);
+    }
+
+    // Once active inbound slots are full again, the next accept evicts one active peer.
+    const CService overflow_addr{ip(htonl(0x04010001))};
+    accept_peer(0x04010001);
+    const auto nodes_after_overflow{connman->TestNodes()};
+    BOOST_CHECK_EQUAL(nodes_after_overflow.size(), inbound_slots + 1);
+    BOOST_CHECK_EQUAL(static_cast<size_t>(std::ranges::count_if(nodes_after_overflow, [](const CNode* node) { return !node->fDisconnect; })), inbound_slots);
+    BOOST_CHECK(std::ranges::any_of(nodes_after_overflow, [&](const CNode* node) { return node->addr == overflow_addr; }));
+
+    connman->StopNodes();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

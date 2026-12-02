@@ -1754,8 +1754,9 @@ bool CConnman::AttemptToEvictConnection(bool evict_tx_relay_peer_only, std::opti
         return false;
     }
     LOCK(m_nodes_mutex);
-    for (CNode* pnode : m_nodes) {
-        if (pnode->GetId() == *node_id_to_evict) {
+    for (auto it = m_nodes.begin(); it != m_nodes.end(); ++it) {
+        CNode* pnode = *it;
+        if (pnode->GetId() == *node_id_to_evict && pnode->IsInboundConn()) {
             LogDebug(BCLog::NET, "selected %s connection for eviction, %s", pnode->ConnectionTypeAsString(), pnode->DisconnectMsg());
             TRACEPOINT(net, evicted_inbound_connection,
                 pnode->GetId(),
@@ -1763,7 +1764,10 @@ bool CConnman::AttemptToEvictConnection(bool evict_tx_relay_peer_only, std::opti
                 pnode->ConnectionTypeAsString().c_str(),
                 pnode->ConnectedThroughNetwork(),
                 TicksSinceEpoch<std::chrono::seconds>(pnode->m_connected));
-            pnode->fDisconnect = true;
+            m_nodes.erase(it);
+            pnode->CloseSocketDisconnect();
+            pnode->Release();
+            m_nodes_disconnected.push_back(pnode);
             return true;
         }
     }
@@ -2015,12 +2019,13 @@ void CConnman::DisconnectNodes()
     }
     {
         // Delete disconnected nodes
-        std::list<CNode*> nodes_disconnected_copy = m_nodes_disconnected;
+        std::list<CNode*> nodes_disconnected_copy;
+        WITH_LOCK(m_nodes_mutex, nodes_disconnected_copy = m_nodes_disconnected);
         for (CNode* pnode : nodes_disconnected_copy)
         {
             // Destroy the object only after other threads have stopped using it.
             if (pnode->GetRefCount() <= 0) {
-                std::erase(m_nodes_disconnected, pnode);
+                WITH_LOCK(m_nodes_mutex, std::erase(m_nodes_disconnected, pnode));
                 DeleteNode(pnode);
             }
         }
@@ -3835,10 +3840,11 @@ void CConnman::StopNodes()
         DeleteNode(pnode);
     }
 
-    for (CNode* pnode : m_nodes_disconnected) {
+    std::list<CNode*> disconnected_nodes;
+    WITH_LOCK(m_nodes_mutex, disconnected_nodes.swap(m_nodes_disconnected));
+    for (CNode* pnode : disconnected_nodes) {
         DeleteNode(pnode);
     }
-    m_nodes_disconnected.clear();
     WITH_LOCK(m_reconnections_mutex, m_reconnections.clear());
     vhListenSocket.clear();
     semOutbound.reset();
