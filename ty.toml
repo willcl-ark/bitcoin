@@ -11,4 +11,3 @@ allowed-unresolved-imports = ["bcc", "capnp", "plyvel"]
 invalid-argument-type = "ignore"
 missing-attribute = "ignore"
 missing-union-attribute = "ignore"
-unsupported-operator = "ignore"

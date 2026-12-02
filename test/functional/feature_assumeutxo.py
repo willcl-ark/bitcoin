@@ -103,11 +103,11 @@ class AssumeutxoTest(BitcoinTestFramework):
         self.log.info("  - snapshot file with mismatching network magic")
         invalid_magics = [
             # magic, name, real
-            [MAGIC_BYTES["mainnet"], "main", True],
-            [MAGIC_BYTES["testnet4"], "testnet4", True],
-            [MAGIC_BYTES["signet"], "signet", True],
-            [0x00000000.to_bytes(4, 'big'), "", False],
-            [0xffffffff.to_bytes(4, 'big'), "", False],
+            (MAGIC_BYTES["mainnet"], "main", True),
+            (MAGIC_BYTES["testnet4"], "testnet4", True),
+            (MAGIC_BYTES["signet"], "signet", True),
+            (0x00000000.to_bytes(4, 'big'), "", False),
+            (0xffffffff.to_bytes(4, 'big'), "", False),
         ]
         for [magic, name, real] in invalid_magics:
             with open(bad_snapshot_path, 'wb') as f:
@@ -139,21 +139,21 @@ class AssumeutxoTest(BitcoinTestFramework):
         self.log.info("  - snapshot file with alternated but parsable UTXO data results in different hash")
         cases = [
             # (content, offset, wrong_hash, custom_message)
-            [b"\xff" * 32, 0, "43bb0fcc50f3789d50ce41891810bbc571d549a32e2bbaabfc036f73ae2a23f9", None],  # wrong outpoint hash
-            [(2).to_bytes(1, "little"), 32, None, "Bad snapshot data after deserializing 2 coins."],  # wrong txid coins count
-            [b"\xfd\xff\xff", 32, None, "Mismatch in coins count in snapshot metadata and actual snapshot data"],  # txid coins count exceeds coins left
-            [b"\x01", 33, "0b0e96fd9a556157a68d9e6fe6e2c7562169c730347565ce0725032f824bea34", None],  # wrong outpoint index
-            [b"\x83", 34, "52084c732f760fbcfb804d854815a9145111e93d7c7f3f7bfcb0ade1ea4f6b99", None],  # wrong coin code VARINT
-            [b"\x80", 34, "c1a1308fcf04cbb14fc777467eb5e98e77a921b66eac4ad47877d0b6ed7b15b1", None],  # another wrong coin code
-            [b"\x84\x58", 34, None, "Bad snapshot data after deserializing 0 coins"],  # wrong coin case with height 364 and coinbase 0
-            [
+            (b"\xff" * 32, 0, "43bb0fcc50f3789d50ce41891810bbc571d549a32e2bbaabfc036f73ae2a23f9", None),  # wrong outpoint hash
+            ((2).to_bytes(1, "little"), 32, None, "Bad snapshot data after deserializing 2 coins."),  # wrong txid coins count
+            (b"\xfd\xff\xff", 32, None, "Mismatch in coins count in snapshot metadata and actual snapshot data"),  # txid coins count exceeds coins left
+            (b"\x01", 33, "0b0e96fd9a556157a68d9e6fe6e2c7562169c730347565ce0725032f824bea34", None),  # wrong outpoint index
+            (b"\x83", 34, "52084c732f760fbcfb804d854815a9145111e93d7c7f3f7bfcb0ade1ea4f6b99", None),  # wrong coin code VARINT
+            (b"\x80", 34, "c1a1308fcf04cbb14fc777467eb5e98e77a921b66eac4ad47877d0b6ed7b15b1", None),  # another wrong coin code
+            (b"\x84\x58", 34, None, "Bad snapshot data after deserializing 0 coins"),  # wrong coin case with height 364 and coinbase 0
+            (
                 # compressed txout value + scriptpubkey
                 ser_varint(compress_amount(MAX_MONEY + 1)) + ser_varint(0),
                 # txid + coins per txid + vout + coin height
                 32 + 1 + 1 + 2,
                 None,
                 "Bad snapshot data after deserializing 0 coins - bad tx out value"
-            ],  # Amount exceeds MAX_MONEY
+            ),  # Amount exceeds MAX_MONEY
         ]
 
         for content, offset, wrong_hash, custom_message in cases:

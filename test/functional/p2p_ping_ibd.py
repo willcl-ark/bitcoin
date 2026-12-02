@@ -169,6 +169,7 @@ class PingIBDTest(BitcoinTestFramework):
         # it would time out after TIMEOUT_INTERVAL.
         peer.wait_until(lambda: "ping" in peer.last_message)
         ping_start = node.mocktime
+        assert ping_start is not None
 
         self.log.info("Announce the blocks and wait for the node to request them")
         peer.send_and_ping(msg_headers([CBlockHeader(block) for block in blocks]))
