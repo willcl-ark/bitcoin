@@ -1622,7 +1622,7 @@ class msg_filteradd:
     __slots__ = ("data")
     msgtype = b"filteradd"
 
-    def __init__(self, data):
+    def __init__(self, data=b""):
         self.data = data
 
     def deserialize(self, f):
