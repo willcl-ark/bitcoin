@@ -13,4 +13,3 @@ replace-imports-with-any = ["capnp"]
 invalid-argument-type = "ignore"
 missing-attribute = "ignore"
 missing-union-attribute = "ignore"
-unsupported-operator = "ignore"

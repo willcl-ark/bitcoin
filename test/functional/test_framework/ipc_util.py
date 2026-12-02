@@ -79,6 +79,7 @@ async def wait_and_do(wait_fn, do_fn, sleep_time=0.1, check_order=False):
 
     await asyncio.gather(wait(), do())
     if check_order:
+        assert wait_done is not None and do_called is not None
         assert wait_done >= do_called, f"wait finished {do_called - wait_done:.3f}s before do_fn was called"
     return result
 

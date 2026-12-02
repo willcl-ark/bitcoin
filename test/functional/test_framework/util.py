@@ -49,13 +49,16 @@ class JSONRPCException(Exception):
 def assert_approx(v, vexp, vspan=0.00001):
     """Assert that `v` is within `vspan` of `vexp`"""
     if isinstance(v, Decimal) or isinstance(vexp, Decimal):
-        v=Decimal(v)
-        vexp=Decimal(vexp)
-        vspan=Decimal(vspan)
-    if v < vexp - vspan:
-        raise AssertionError("%s < [%s..%s]" % (str(v), str(vexp - vspan), str(vexp + vspan)))
-    if v > vexp + vspan:
-        raise AssertionError("%s > [%s..%s]" % (str(v), str(vexp - vspan), str(vexp + vspan)))
+        v = Decimal(v)
+        vexp = Decimal(vexp)
+        vspan = Decimal(vspan)
+        low, high = vexp - vspan, vexp + vspan
+    else:
+        low, high = vexp - vspan, vexp + vspan
+    if v < low:
+        raise AssertionError(f"{v} < [{low}..{high}]")
+    if v > high:
+        raise AssertionError(f"{v} > [{low}..{high}]")
 
 
 def assert_fee_amount(fee, tx_size, feerate_BTC_kvB):
@@ -494,7 +497,7 @@ PORT_RANGE = 5000
 
 class PortSeed:
     # Must be initialized with a unique integer for each process
-    n = None
+    n: int
 
 def p2p_port(n):
     assert n < MAX_NODES
@@ -578,7 +581,7 @@ def write_config(config_path, *, n, chain, extra_config="", disable_autoconnect=
         #    = 151 + 8 + 3 + 2 + 16 = 180;
         #  num_p2p_max_connections = available_fds - min_required_fds = 256 - 180 = 76;
         f.write("maxconnections=76\n")
-        f.write("par=" + str(min(2, os.cpu_count())) + "\n")
+        f.write("par=" + str(min(2, os.cpu_count() or 1)) + "\n")
         # Use a single prevoutfetch worker thread to keep per-node resource usage low.
         f.write("prevoutfetchthreads=1\n")
         f.write(extra_config)
