@@ -885,6 +885,7 @@ class PrefilledTransaction:
         self.tx.deserialize(f)
 
     def serialize(self, with_witness=True):
+        assert self.tx is not None
         r = b""
         r += ser_compact_size(self.index)
         if with_witness:
@@ -1707,6 +1708,7 @@ class msg_cmpctblock:
         self.header_and_shortids.deserialize(f)
 
     def serialize(self):
+        assert self.header_and_shortids is not None
         r = b""
         r += self.header_and_shortids.serialize()
         return r
@@ -1727,6 +1729,7 @@ class msg_getblocktxn:
         self.block_txn_request.deserialize(f)
 
     def serialize(self):
+        assert self.block_txn_request is not None
         r = b""
         r += self.block_txn_request.serialize()
         return r
@@ -1776,6 +1779,7 @@ class msg_getcfilters:
         self.stop_hash = deser_uint256(f)
 
     def serialize(self):
+        assert self.filter_type is not None and self.start_height is not None
         r = b""
         r += self.filter_type.to_bytes(1, "little")
         r += self.start_height.to_bytes(4, "little")
@@ -1801,6 +1805,7 @@ class msg_cfilter:
         self.filter_data = deser_string(f)
 
     def serialize(self):
+        assert self.filter_type is not None
         r = b""
         r += self.filter_type.to_bytes(1, "little")
         r += ser_uint256(self.block_hash)
@@ -1826,6 +1831,7 @@ class msg_getcfheaders:
         self.stop_hash = deser_uint256(f)
 
     def serialize(self):
+        assert self.filter_type is not None and self.start_height is not None
         r = b""
         r += self.filter_type.to_bytes(1, "little")
         r += self.start_height.to_bytes(4, "little")
@@ -1853,6 +1859,7 @@ class msg_cfheaders:
         self.hashes = deser_uint256_vector(f)
 
     def serialize(self):
+        assert self.filter_type is not None
         r = b""
         r += self.filter_type.to_bytes(1, "little")
         r += ser_uint256(self.stop_hash)
@@ -1877,6 +1884,7 @@ class msg_getcfcheckpt:
         self.stop_hash = deser_uint256(f)
 
     def serialize(self):
+        assert self.filter_type is not None
         r = b""
         r += self.filter_type.to_bytes(1, "little")
         r += ser_uint256(self.stop_hash)
@@ -1901,6 +1909,7 @@ class msg_cfcheckpt:
         self.headers = deser_uint256_vector(f)
 
     def serialize(self):
+        assert self.filter_type is not None
         r = b""
         r += self.filter_type.to_bytes(1, "little")
         r += ser_uint256(self.stop_hash)

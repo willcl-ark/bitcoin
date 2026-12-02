@@ -6,6 +6,3 @@ root = ["test/functional"]
 
 [analysis]
 allowed-unresolved-imports = ["bcc", "capnp", "plyvel"]
-
-[rules]
-missing-union-attribute = "ignore"

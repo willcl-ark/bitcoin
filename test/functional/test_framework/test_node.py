@@ -189,7 +189,7 @@ class TestNode():
         self.use_cli = use_cli
 
         self.running = False
-        self.process = None
+        self._process = None
         self.rpc_connected = False
         self._rpc = None # Should usually not be accessed directly in tests to allow for --usecli mode
         self.reuse_http_connections = True # Must be set before create_new_rpc_connection(), i.e. before restarting node
@@ -230,10 +230,19 @@ class TestNode():
         """Raise an AssertionError with msg modified to identify this node."""
         raise AssertionError(self._node_msg(msg))
 
+    @property
+    def process(self):
+        assert self._process is not None, self._node_msg("Node process has not been started")
+        return self._process
+
+    @process.setter
+    def process(self, process: subprocess.Popen | None):
+        self._process = process
+
     def __del__(self):
         # Ensure that we don't leave any bitcoind processes lying around after
         # the test ends
-        if self.process:
+        if self._process is not None:
             # Should only happen on test failure
             # Avoid using logger, as that may have already been shutdown when
             # this destructor is called.

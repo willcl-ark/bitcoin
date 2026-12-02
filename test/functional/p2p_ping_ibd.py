@@ -97,7 +97,7 @@ class PingIBDTest(BitcoinTestFramework):
     def set_reading(self, peer, enabled):
         """Pause or resume reading from the peer's socket."""
         pause_or_resume = peer._transport.resume_reading if enabled else peer._transport.pause_reading
-        NetworkThread.network_event_loop.call_soon_threadsafe(pause_or_resume)
+        NetworkThread.get_network_event_loop().call_soon_threadsafe(pause_or_resume)
 
     def bytes_sent(self, node, msg_type):
         return node.getpeerinfo()[0]["bytessent_per_msg"].get(msg_type, 0)
