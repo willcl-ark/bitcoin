@@ -185,7 +185,7 @@ class TestNode():
                 self.args.append("-v2transport=0")
         # if v2transport is requested via global flag but not supported for node version, ignore it
 
-        self.cli = None
+        self._cli = None
         self.use_cli = use_cli
 
         self.running = False
@@ -239,6 +239,11 @@ class TestNode():
             # this destructor is called.
             print(self._node_msg("Cleaning up leftover process"), file=sys.stderr)
             self.process.kill()
+
+    @property
+    def cli(self):
+        assert self._cli is not None, self._node_msg("No CLI connection")
+        return self._cli
 
     def __getattr__(self, name):
         """Dispatches any unrecognised messages to the RPC connection or a CLI instance."""
@@ -404,7 +409,7 @@ class TestNode():
                 # Set rpc_connected even if we are in use_cli mode so that we know we can call self.stop() if needed.
                 self.rpc_connected = True
                 self.url = rpc.rpc_url
-                self.cli = self.create_new_rpc_connection(mode="CLI")
+                self._cli = self.create_new_rpc_connection(mode="CLI")
                 if self.use_cli:
                     return
                 self._rpc = rpc
