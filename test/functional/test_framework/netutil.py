@@ -257,7 +257,10 @@ def set_ephemeral_port_range(sock):
             sock.setsockopt(socket.IPPROTO_IP, IP_PORTRANGE, IP_PORTRANGE_HIGH)
 
 
-def _create_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None):
+_DEFAULT_TIMEOUT = socket._GLOBAL_DEFAULT_TIMEOUT  # ty: ignore[missing-attribute]
+
+
+def _create_connection(address, timeout=_DEFAULT_TIMEOUT, source_address=None):
     """Like socket.create_connection(), but keep BSD source ports out of the test range."""
     host, port = address
     last_error = None
@@ -266,7 +269,7 @@ def _create_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_a
         try:
             sock = socket.socket(family, socktype, proto)
             set_ephemeral_port_range(sock)
-            if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+            if timeout is not _DEFAULT_TIMEOUT:
                 sock.settimeout(timeout)
             if source_address:
                 sock.bind(source_address)

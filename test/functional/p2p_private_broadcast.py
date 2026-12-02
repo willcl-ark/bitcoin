@@ -66,8 +66,7 @@ class P2PPrivateBroadcast(BitcoinTestFramework):
 
         self.destinations_lock = threading.Lock()
 
-        self.trigger_no_relay_peer = False
-        self.no_relay_peer = None
+        self.next_no_relay_peer = None
 
         def destinations_factory(requested_to_addr, requested_to_port, proxy_client):
             """
@@ -115,11 +114,10 @@ class P2PPrivateBroadcast(BitcoinTestFramework):
                     if conn_type == "outbound-full-relay" and not any(dest["conn_type"] == "outbound-full-relay" for dest in self.destinations):
                         listener = P2PDataStore()
                         target_name = "Python P2PDataStore"
-                    elif conn_type == "private-broadcast" and self.trigger_no_relay_peer:
-                        listener = NoRelayP2PInterface()
+                    elif conn_type == "private-broadcast" and self.next_no_relay_peer is not None:
+                        listener = self.next_no_relay_peer
                         target_name = "Python NoRelayP2PInterface"
-                        self.trigger_no_relay_peer = False
-                        self.no_relay_peer = listener
+                        self.next_no_relay_peer = None
                     else:
                         listener = P2PInterface()
                         target_name = "Python P2PInterface"
@@ -280,14 +278,10 @@ class P2PPrivateBroadcast(BitcoinTestFramework):
         wtxid_int = int(txs[0]["wtxid"], 16)
         inv = CInv(MSG_WTX, wtxid_int)
 
-        tx_returner = None # First outbound-full-relay, will be P2PDataStore.
-        other_peer = None # Any other outbound-full-relay, we use the second one.
+        peers = []
 
         def set_tx_returner_and_other():
-            nonlocal tx_returner
-            nonlocal other_peer
-            tx_returner = None
-            other_peer = None
+            tx_returner = None  # First outbound-full-relay, will be P2PDataStore.
             with self.destinations_lock:
                 for dest in self.destinations:
                     if dest["conn_type"] == "outbound-full-relay" and dest["node"] is not None:
@@ -296,11 +290,12 @@ class P2PPrivateBroadcast(BitcoinTestFramework):
                             tx_returner = dest["node"]
                         else:
                             assert(type(dest["node"]) is P2PInterface)
-                            other_peer = dest["node"]
+                            peers.append((tx_returner, dest["node"]))
                             return True
             return False
 
         self.wait_until(set_tx_returner_and_other)
+        tx_returner, other_peer = peers[0]
 
         tx_returner.wait_for_connect()
         other_peer.wait_for_connect()
@@ -398,13 +393,13 @@ class P2PPrivateBroadcast(BitcoinTestFramework):
         disconnect_msg = "Disconnecting: does not support transaction relay (connected in vain)"
         with tx_originator.assert_debug_log(expected_msgs=[disconnect_msg]):
             with self.destinations_lock:
-                self.no_relay_peer = None
-                self.trigger_no_relay_peer = True
+                no_relay_peer = NoRelayP2PInterface()
+                self.next_no_relay_peer = no_relay_peer
             tx_originator.sendrawtransaction(hexstring=tx_no_relay["hex"], maxfeerate=0.1)
-            self.wait_until(lambda: self.no_relay_peer is not None)
-            self.no_relay_peer.wait_until(lambda: self.no_relay_peer.message_count["version"] == 1, check_connected=False)
-            self.no_relay_peer.wait_for_disconnect()
-        assert_equal(self.no_relay_peer.message_count, {"version": 1})
+            self.wait_until(lambda: self.next_no_relay_peer is None)
+            no_relay_peer.wait_until(lambda: no_relay_peer.message_count["version"] == 1, check_connected=False)
+            no_relay_peer.wait_for_disconnect()
+        assert_equal(no_relay_peer.message_count, {"version": 1})
 
         # Stop the SOCKS5 proxy server to avoid it being upset by the bitcoin
         # node disconnecting in the middle of the SOCKS5 handshake when we

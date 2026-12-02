@@ -8,7 +8,7 @@ it binds to the expected ports, and verify that duplicate or conflicting
 -bind/-whitebind configurations are rejected with a descriptive error.
 """
 
-from itertools import combinations_with_replacement
+from itertools import combinations_with_replacement, count
 from test_framework.netutil import (
     addr_to_hex,
     get_bind_addrs,
@@ -39,11 +39,10 @@ class BindExtraTest(BitcoinTestFramework):
         loopback_ipv4 = addr_to_hex("127.0.0.1")
 
         # Start custom ports by reusing unused p2p ports
+        port_indices = count(self.num_nodes)
+
         def extra_port():
-            port = p2p_port(extra_port.index)
-            extra_port.index += 1
-            return port
-        extra_port.index = self.num_nodes
+            return p2p_port(next(port_indices))
 
         # Array of tuples [command line arguments, expected bind addresses].
         self.expected = []
