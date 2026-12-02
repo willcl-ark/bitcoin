@@ -311,7 +311,7 @@ class MiniWallet:
         set by amount_per_output or automatically calculated with a fee_per_output.
         """
         utxos_to_spend = utxos_to_spend or [self.get_utxo(confirmed_only=confirmed_only)]
-        sequence = [sequence] * len(utxos_to_spend) if type(sequence) is int else sequence
+        sequence = [sequence] * len(utxos_to_spend) if isinstance(sequence, int) else sequence
         assert_equal(len(utxos_to_spend), len(sequence))
 
         # calculate output amount
