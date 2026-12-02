@@ -1021,14 +1021,14 @@ class BitcoinTestFramework(metaclass=BitcoinTestMetaClass):
     def skip_if_no_py_capnp(self):
         """Attempt to import the capnp package and skip the test if the import fails."""
         try:
-            import capnp  # type: ignore[import] # noqa: F401
+            import capnp  # noqa: F401
         except ImportError:
             raise SkipTest("capnp module not available.")
 
     def skip_if_no_python_bcc(self):
         """Attempt to import the bcc package and skip the tests if the import fails."""
         try:
-            import bcc  # type: ignore[import] # noqa: F401
+            import bcc  # noqa: F401
         except ImportError:
             raise SkipTest("bcc python module not available")
 

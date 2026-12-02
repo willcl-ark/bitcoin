@@ -20,7 +20,7 @@ from test_framework.util import (
 
 # Test may be skipped and not have capnp installed
 try:
-    import capnp  # type: ignore[import] # noqa: F401
+    import capnp  # noqa: F401
 except ModuleNotFoundError:
     pass
 
