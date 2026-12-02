@@ -51,28 +51,28 @@ class BindExtraTest(BitcoinTestFramework):
         # Node0, no normal -bind=... with -bind=...=onion, thus only the tor target.
         port = extra_port()
         self.expected.append(
-            [
+            (
                 [f"-bind=127.0.0.1:{port}=onion"],
                 [(loopback_ipv4, port)],
-            ],
+            ),
         )
 
         # Node1, both -bind=... and -bind=...=onion.
         port = [extra_port(), extra_port()]
         self.expected.append(
-            [
+            (
                 [f"-bind=127.0.0.1:{port[0]}", f"-bind=127.0.0.1:{port[1]}=onion"],
                 [(loopback_ipv4, port[0]), (loopback_ipv4, port[1])],
-            ],
+            ),
         )
 
         # Node2, no -bind=...=onion, thus no extra port for Tor target.
         port = extra_port()
         self.expected.append(
-            [
+            (
                 [f"-bind=127.0.0.1:{port}"],
                 [(loopback_ipv4, port)],
-            ],
+            ),
         )
 
         self.extra_args = list(map(lambda e: e[0], self.expected))

@@ -10,7 +10,6 @@ allowed-unresolved-imports = ["bcc", "capnp", "plyvel"]
 [rules]
 incompatible-method-override = "ignore"
 invalid-argument-type = "ignore"
-invalid-assignment = "ignore"
 lost-keyword-for-regular-parameter = "ignore"
 missing-attribute = "ignore"
 missing-union-attribute = "ignore"

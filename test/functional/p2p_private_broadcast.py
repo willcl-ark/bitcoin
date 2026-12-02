@@ -52,6 +52,7 @@ MAX_PRIVATE_BROADCAST_ATTEMPTS = 1000
 class NoRelayP2PInterface(P2PInterface):
     def peer_connect_send_version(self, services):
         super().peer_connect_send_version(services)
+        assert self.on_connection_send_msg is not None
         self.on_connection_send_msg.relay = 0
 
 
