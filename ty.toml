@@ -8,5 +8,4 @@ root = ["test/functional"]
 allowed-unresolved-imports = ["bcc", "capnp", "plyvel"]
 
 [rules]
-missing-attribute = "ignore"
 missing-union-attribute = "ignore"

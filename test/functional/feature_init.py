@@ -6,12 +6,12 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import os
-import platform
 import re
 import shutil
 import signal
 import subprocess
 from typing import TypedDict
+import sys
 
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.test_node import (
@@ -31,11 +31,11 @@ ALL_INDEX_ARGS = [
 def get_process_group_kwargs():
     # CTRL_BREAK_EVENT must target a separate process group to avoid
     # terminating the Python test runner.
-    return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if platform.system() == 'Windows' else {}
+    return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if sys.platform == 'win32' else {}
 
 
 def sigterm_node(node):
-    if platform.system() == 'Windows':
+    if sys.platform == 'win32':
         # Don't call Python's terminate() since it calls
         # TerminateProcess(), which unlike SIGTERM doesn't allow
         # bitcoind to perform any shutdown logic.
@@ -309,7 +309,7 @@ class InitTest(BitcoinTestFramework):
             self.wait_until(lambda: any(c["method"] == "waitforblockheight" for c in node.cli.getrpcinfo()["active_commands"]))
 
             self.log.debug(f"Sending break signal to pid {node.process.pid}")
-            if platform.system() == 'Windows':
+            if sys.platform == 'win32':
                 # Note: CTRL_C_EVENT should not be sent here because unlike
                 # CTRL_BREAK_EVENT it can not be targeted at a specific process
                 # group and may behave unpredictably.

@@ -103,6 +103,8 @@ class BitcoinTestFramework(metaclass=BitcoinTestMetaClass):
 
     This class also contains various public and private helper methods."""
 
+    num_nodes: int
+
     def __init__(self, test_file) -> None:
         """Sets test framework defaults. Do not override this method. Instead, override the set_test_params() method"""
         self.chain: str = 'regtest'
@@ -267,9 +269,10 @@ class BitcoinTestFramework(metaclass=BitcoinTestMetaClass):
         self.log.info("PRNG seed is: {}".format(seed))
 
         self.log.debug('Setting up network thread')
-        self.network_thread = NetworkThread()
-        self.network_thread.start()
-        self.wait_until(lambda: self.network_thread.network_event_loop is not None and self.network_thread.network_event_loop.is_running())
+        network_thread = NetworkThread()
+        self.network_thread = network_thread
+        network_thread.start()
+        self.wait_until(lambda: network_thread.network_event_loop is not None and network_thread.network_event_loop.is_running())
 
         if self.options.usecli:
             if not self.supports_cli:
@@ -288,8 +291,9 @@ class BitcoinTestFramework(metaclass=BitcoinTestMetaClass):
             print("Testcase failed. Attaching python debugger. Enter ? for help")
             pdb.set_trace()
 
-        self.log.debug('Closing down network thread')
-        self.network_thread.close(timeout=self.options.timeout_factor * 10)
+        if self.network_thread is not None:
+            self.log.debug('Closing down network thread')
+            self.network_thread.close(timeout=self.options.timeout_factor * 10)
         if self.success == TestStatus.FAILED:
             self.log.info("Not stopping nodes as test failed. The dangling processes will be cleaned up later.")
         else:

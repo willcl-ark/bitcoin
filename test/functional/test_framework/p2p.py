@@ -236,7 +236,7 @@ class P2PConnection(asyncio.Protocol):
         self._transport = transport
         # in an inbound connection to the TestNode with P2PConnection as the initiator, [TestNode <---- P2PConnection]
         # send the initial handshake immediately
-        if self.supports_v2_p2p and self.v2_state.initiating and not self.v2_state.tried_v2_handshake:
+        if self.v2_state is not None and self.v2_state.initiating and not self.v2_state.tried_v2_handshake:
             send_handshake_bytes = self.v2_state.initiate_v2_handshake()
             logger.debug(f"sending {len(self.v2_state.sent_garbage)} bytes of garbage data")
             self.send_raw_message(send_handshake_bytes)
@@ -272,6 +272,7 @@ class P2PConnection(asyncio.Protocol):
         `initiate_v2_handshake()` is immediately done by the initiator when the connection is established in
         `connection_made()`. The rest of the initial v2 handshake functions are handled here.
         """
+        assert self.v2_state is not None
         if not self.v2_state.peer:
             if not self.v2_state.initiating and not self.v2_state.sent_garbage:
                 # if the responder hasn't sent garbage yet, the responder is still reading ellswift bytes
@@ -318,7 +319,7 @@ class P2PConnection(asyncio.Protocol):
         """asyncio callback when data is read from the socket."""
         if len(data) > 0:
             self.recvbuf += data
-            if self.supports_v2_p2p and not self.v2_state.tried_v2_handshake:
+            if self.v2_state is not None and not self.v2_state.tried_v2_handshake:
                 self._on_data_v2_handshake()
             else:
                 self._on_data()
@@ -331,7 +332,7 @@ class P2PConnection(asyncio.Protocol):
         the on_message callback for processing."""
         try:
             while True:
-                if self.supports_v2_p2p:
+                if self.v2_state is not None:
                     # v2 P2P messages are read
                     msglen, msg = self.v2_state.v2_receive_packet(self.recvbuf)
                     if msglen == -1:
@@ -436,9 +437,9 @@ class P2PConnection(asyncio.Protocol):
         """Build a serialized P2P message"""
         msgtype = message.msgtype
         data = message.serialize()
-        if self.supports_v2_p2p:
-            if msgtype in SHORTID.values():
-                tmsg = MSGTYPE_TO_SHORTID.get(msgtype).to_bytes(1, 'big')
+        if self.v2_state is not None:
+            if msgtype in MSGTYPE_TO_SHORTID:
+                tmsg = MSGTYPE_TO_SHORTID[msgtype].to_bytes(1, 'big')
             else:
                 tmsg = b"\x00"
                 tmsg += msgtype
