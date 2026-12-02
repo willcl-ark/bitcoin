@@ -20,7 +20,6 @@ import csv
 import datetime
 import os
 import pathlib
-import platform
 import time
 import shutil
 import signal
@@ -55,9 +54,9 @@ except UnicodeDecodeError:
     CROSS = "x "
     CIRCLE = "o "
 
-if platform.system() == 'Windows':
+if sys.platform == 'win32':
     import ctypes
-    kernel32 = ctypes.windll.kernel32  # type: ignore
+    kernel32 = ctypes.windll.kernel32
     ENABLE_VIRTUAL_TERMINAL_PROCESSING = 4
     STD_OUTPUT_HANDLE = -11
     STD_ERROR_HANDLE = -12
