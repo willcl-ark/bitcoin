@@ -139,33 +139,66 @@ class IBDFrontierTest(BitcoinTestFramework):
             headers.append(CBlockHeader(block))
             prev_hash = block.hash_int
 
-        # First peer claims the next frontier block and never delivers it.
-        staller = node.add_outbound_p2p_connection(ControlledPeer(), p2p_idx=0, connection_type="outbound-full-relay")
-        staller.send_and_ping(msg_headers(headers))
-        self.wait_until(lambda: ordered_hashes[0] in staller.outstanding())
+        # Measure slow_peer (1s) on block 0 and fast_peer (1us) on block 1 before starting the stallers.
+        slow_peer = node.add_outbound_p2p_connection(ControlledPeer(), p2p_idx=0, connection_type="outbound-full-relay")
+        slow_peer.send_and_ping(msg_headers(headers[:1]))
+        self.wait_until(lambda: ordered_hashes[0] in slow_peer.outstanding())
+        self.mocktime += 1
+        node.setmocktime(self.mocktime)
+        slow_peer.deliver_one(blocks)
+        self.wait_until(lambda: node.getblockcount() == initial_height + 1)
+        slow_peer.sync_with_ping()
 
-        # Second peer delivers the remaining blocks immediately so it is measured fast and idle.
         fast_peer = node.add_outbound_p2p_connection(ControlledPeer(), p2p_idx=1, connection_type="outbound-full-relay")
+        fast_peer.send_and_ping(msg_headers(headers[:2]))
+        self.wait_until(lambda: ordered_hashes[1] in fast_peer.outstanding())
+        fast_peer.deliver_one(blocks)
+        self.wait_until(lambda: node.getblockcount() == initial_height + 2)
+        fast_peer.sync_with_ping()
+
+        # Two stalling peers each claim one of the next frontier blocks at the current mocktime.
+        staller_a = node.add_outbound_p2p_connection(ControlledPeer(), p2p_idx=2, connection_type="outbound-full-relay")
+        staller_a.send_and_ping(msg_headers(headers[:3]))
+        self.wait_until(lambda: ordered_hashes[2] in staller_a.outstanding())
+
+        staller_b = node.add_outbound_p2p_connection(ControlledPeer(), p2p_idx=3, connection_type="outbound-full-relay")
+        staller_b.send_and_ping(msg_headers(headers[:4]))
+        self.wait_until(lambda: ordered_hashes[3] in staller_b.outstanding())
+
+        # fast_peer drains the remaining blocks immediately while both frontier blocks remain withheld.
         fast_peer.send_and_ping(msg_headers(headers))
         self.wait_until(lambda: len(fast_peer.outstanding()) > 0)
         while fast_peer.outstanding():
             fast_peer.deliver_one(blocks)
             fast_peer.sync_with_ping()
 
-        # The first block is still withheld by staller, so tip has not advanced yet.
-        assert_equal(node.getblockcount(), initial_height)
-        assert ordered_hashes[0] not in fast_peer.requested
+        # Give slow_peer the full header chain so it sees the entire frontier.
+        slow_peer.send_and_ping(msg_headers(headers))
 
-        # After IBD_HEDGE_MIN_DELAY (1s), fast_peer hedges the frontier block.
+        assert_equal(node.getblockcount(), initial_height + 2)
+        assert ordered_hashes[2] not in fast_peer.requested
+        assert ordered_hashes[3] not in fast_peer.requested
+
+        # After 5s (> 4 * slow_peer delivery), fast_peer hedges block 2 (filling its 1-hedge slot),
+        # while slow_peer must NOT steal the hedge slot for block 3.
         with node.assert_debug_log(expected_msgs=["Hedging frontier block"]):
-            self.mocktime += 2
+            self.mocktime += 5
             node.setmocktime(self.mocktime)
             fast_peer.sync_with_ping()
-            self.wait_until(lambda: ordered_hashes[0] in fast_peer.outstanding())
+            self.wait_until(lambda: ordered_hashes[2] in fast_peer.outstanding())
+            slow_peer.sync_with_ping()
+        assert ordered_hashes[3] not in slow_peer.requested
+        assert ordered_hashes[3] not in fast_peer.requested
 
+        # Once fast_peer delivers block 2, its hedge slot opens and it hedges block 3.
+        fast_peer.deliver_one(blocks)
+        self.wait_until(lambda: node.getblockcount() == initial_height + 3)
+        fast_peer.sync_with_ping()
+        self.wait_until(lambda: ordered_hashes[3] in fast_peer.outstanding())
         fast_peer.deliver_one(blocks)
         self.wait_until(lambda: node.getblockcount() == initial_height + hedge_blocks_count)
-        assert staller.is_connected
+        assert staller_a.is_connected
+        assert staller_b.is_connected
 
     def test_hedge_disconnect_cleanup(self):
         self.log.info("Test that disconnecting peers with open hedges releases m_hedges_in_flight")

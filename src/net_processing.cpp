@@ -1785,6 +1785,10 @@ const CBlockIndex* PeerManagerImpl::MaybeFindFrontierHedge(const Peer& peer, con
         walk = walk->pprev;
     }
 
+    // Only allow fast frontier peers to hedge so slower peers do not claim the single hedge
+    // slot and queue it behind a slow wire pipeline.
+    if (ShouldSkipFrontier(peer.m_id, state, *frontier.back(), current_time)) return nullptr;
+
     const auto stalling_timeout{m_block_stalling_timeout.load()};
     const auto hedge_delay{std::max(
         std::chrono::duration_cast<std::chrono::microseconds>(IBD_HEDGE_MIN_DELAY),
