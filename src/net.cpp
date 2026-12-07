@@ -2582,6 +2582,15 @@ void CConnman::StartExtraBlockRelayPeers()
     m_start_extra_block_relay_peers = true;
 }
 
+void CConnman::SetIBDExtraBlockRelayPeers(bool flag)
+{
+    const bool prev{m_ibd_extra_block_relay_peers.exchange(flag)};
+    if (prev != flag) {
+        LogDebug(BCLog::NET, "setting IBD extra block-relay-only peers=%s (target=%d)\n",
+                 flag ? "true" : "false", TargetOutboundBlockRelay());
+    }
+}
+
 // Return the number of outbound connections that are full relay (not blocks only)
 int CConnman::GetFullOutboundConnCount() const
 {
@@ -2632,7 +2641,7 @@ int CConnman::GetExtraBlockRelayCount() const
             }
         }
     }
-    return std::max(block_relay_peers - m_max_outbound_block_relay, 0);
+    return std::max(block_relay_peers - TargetOutboundBlockRelay(), 0);
 }
 
 bool CConnman::EvictTxPeerIfFull(std::optional<NodeId> protect_peer)
@@ -2893,7 +2902,7 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
             anchor = true;
         } else if (nOutboundFullRelay < m_max_outbound_full_relay) {
             // OUTBOUND_FULL_RELAY
-        } else if (nOutboundBlockRelay < m_max_outbound_block_relay) {
+        } else if (nOutboundBlockRelay < TargetOutboundBlockRelay()) {
             conn_type = ConnectionType::BLOCK_RELAY;
         } else if (GetTryNewOutboundPeer()) {
             // OUTBOUND_FULL_RELAY
@@ -3738,7 +3747,7 @@ bool CConnman::Start(CScheduler& scheduler, const Options& connOptions)
 
     if (semOutbound == nullptr) {
         // initialize semaphore
-        semOutbound = std::make_unique<std::counting_semaphore<>>(std::min(m_max_automatic_outbound, m_max_automatic_connections));
+        semOutbound = std::make_unique<std::counting_semaphore<>>(m_sem_outbound_max);
     }
     if (semAddnode == nullptr) {
         // initialize semaphore
@@ -3838,7 +3847,7 @@ void CConnman::Interrupt()
     g_socks5_interrupt();
 
     if (semOutbound) {
-        for (int i=0; i<m_max_automatic_outbound; i++) {
+        for (int i = 0; i < m_sem_outbound_max; i++) {
             semOutbound->release();
         }
     }

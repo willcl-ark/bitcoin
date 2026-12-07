@@ -2484,6 +2484,8 @@ PeerManagerImpl::~PeerManagerImpl()
 
 void PeerManagerImpl::StartScheduledTasks(CScheduler& scheduler)
 {
+    m_connman.SetIBDExtraBlockRelayPeers(m_chainman.IsInitialBlockDownload());
+
     // Stale tip checking and peer eviction are on two different timers, but we
     // don't want them to get out of sync due to drift in the scheduler, so we
     // combine them in one function and schedule at the quicker (peer-eviction)
@@ -2508,6 +2510,7 @@ void PeerManagerImpl::ActiveTipChange(const CBlockIndex& new_tip, bool is_ibd)
     AssertLockNotHeld(m_tx_download_mutex);
 
     if (!is_ibd) {
+        m_connman.SetIBDExtraBlockRelayPeers(false);
         LOCK(m_tx_download_mutex);
         // If the chain tip has changed, previously rejected transactions might now be valid, e.g. due
         // to a timelock. Reset the rejection filters to give those transactions another chance if we
@@ -6377,6 +6380,10 @@ void PeerManagerImpl::CheckForStaleTipAndEvictPeers()
 
     const auto current_time{NodeClock::now()};
     auto now{GetTime<std::chrono::seconds>()};
+
+    if (!m_chainman.IsInitialBlockDownload()) {
+        m_connman.SetIBDExtraBlockRelayPeers(false);
+    }
 
     EvictExtraOutboundPeers(current_time);
 
