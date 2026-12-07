@@ -139,6 +139,15 @@ static constexpr size_t MAX_IBD_BYTES_IN_TRANSIT_PER_PEER{64 * 1024 * 1024};
 /** Maximum blocks to keep in flight from a single peer during initial block download,
  *  even when blocks are small, so one peer cannot monopolize the download window. */
 static constexpr int MAX_IBD_BLOCKS_IN_TRANSIT_PER_PEER{128};
+/** Number of heights ahead of the download window base reserved for fast peers during IBD
+ *  whenever faster peers are available to serve them. */
+static constexpr int IBD_FRONTIER_WINDOW{64};
+/** Minimum smoothed block delivery time before a peer is considered slow and steered away
+ *  from the IBD frontier. */
+static constexpr auto IBD_FRONTIER_SLOW_MIN_TIME{250ms};
+/** Multiple of the fastest active IBD peer's delivery time above which a peer is steered to
+ *  the tail of the download window. */
+static constexpr int IBD_FRONTIER_SLOW_FACTOR{3};
 /** In initial block download a peer has at most one block outstanding beyond those it delivers in this time,
  *  going by the blocks it sent so far: the blocks asked of a peer are the lowest not yet asked for, and every
  *  block downloaded above them waits for them. */
@@ -1029,6 +1038,10 @@ private:
 
     bool TipMayBeStale() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
+    /** Return true if a slow or unmeasured peer should skip the IBD frontier window
+     *  because a faster active peer can serve it. */
+    bool ShouldSkipFrontier(NodeId peer_id, const CNodeState& state, const CBlockIndex& frontier_block, std::chrono::microseconds now) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
     /** Update pindexLastCommonBlock and add not-in-flight missing successors to vBlocks, until it has
      *  at most count entries.
      */
@@ -1064,7 +1077,7 @@ private:
     *                     block in the window is in flight and no other peer is
     *                     trying to download the next block).
     */
-    void FindNextBlocks(std::vector<const CBlockIndex*>& vBlocks, const Peer& peer, CNodeState *state, const CBlockIndex *pindexWalk, unsigned int count, int nWindowEnd, const CChain* activeChain=nullptr, NodeId* nodeStaller=nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    void FindNextBlocks(std::vector<const CBlockIndex*>& vBlocks, const Peer& peer, CNodeState *state, const CBlockIndex *pindexWalk, unsigned int count, int nWindowEnd, const CChain* activeChain=nullptr, NodeId* nodeStaller=nullptr, int min_height=0) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     /* Multimap used to preserve insertion order */
     typedef std::multimap<uint256, std::pair<NodeId, std::list<QueuedBlock>::iterator>> BlockDownloadMap;
@@ -1521,6 +1534,25 @@ void PeerManagerImpl::UpdateBlockAvailability(NodeId nodeid, const uint256 &hash
     }
 }
 
+bool PeerManagerImpl::ShouldSkipFrontier(NodeId peer_id, const CNodeState& state, const CBlockIndex& frontier_block, std::chrono::microseconds now) const
+{
+    AssertLockHeld(cs_main);
+    auto fastest_other{std::chrono::microseconds::max()};
+    for (const auto& [other_id, other] : m_node_states) {
+        if (other_id == peer_id) continue;
+        if (m_num_preferred_download_peers > 0 && !other.fPreferredDownload) continue;
+        if (other.m_block_delivery_time == 0us) continue;
+        if (other.m_stalling_since != 0us || other.m_block_download_paused_until > now) continue;
+        if (!other.pindexBestKnownBlock || other.pindexBestKnownBlock->GetAncestor(frontier_block.nHeight) != &frontier_block) continue;
+        fastest_other = std::min(fastest_other, other.m_block_delivery_time);
+    }
+    if (fastest_other == std::chrono::microseconds::max()) return false;
+    // Probe unmeasured peers on the tail only while a genuinely fast peer can serve the frontier.
+    if (state.m_block_delivery_time == 0us) return fastest_other <= IBD_FRONTIER_SLOW_MIN_TIME;
+    return state.m_block_delivery_time > IBD_FRONTIER_SLOW_MIN_TIME &&
+           state.m_block_delivery_time > fastest_other * IBD_FRONTIER_SLOW_FACTOR;
+}
+
 // Logic for calculating which blocks to download from a given peer, given our current tip.
 void PeerManagerImpl::FindNextBlocksToDownload(const Peer& peer, unsigned int count, std::vector<const CBlockIndex*>& vBlocks, NodeId& nodeStaller)
 {
@@ -1567,9 +1599,23 @@ void PeerManagerImpl::FindNextBlocksToDownload(const Peer& peer, unsigned int co
     // Never fetch further than the best block we know the peer has, or more than BLOCK_DOWNLOAD_WINDOW + 1 beyond the last
     // linked block we have in common with this peer. The +1 is so we can detect stalling, namely if we would be able to
     // download that next block if the window were 1 larger.
+    const CBlockIndex* const active_tip{m_chainman.ActiveTip()};
+    const bool beyond_tip{active_tip && state->pindexLastCommonBlock->GetAncestor(active_tip->nHeight) == active_tip};
+    const int window_base{beyond_tip ? active_tip->nHeight : state->pindexLastCommonBlock->nHeight};
     int nWindowEnd = state->pindexLastCommonBlock->nHeight + BLOCK_DOWNLOAD_WINDOW;
 
-    FindNextBlocks(vBlocks, peer, state, pindexWalk, count, nWindowEnd, &m_chainman.ActiveChain(), &nodeStaller);
+    int min_height{0};
+    if (beyond_tip && m_chainman.IsInitialBlockDownload()) {
+        const int frontier_end{window_base + IBD_FRONTIER_WINDOW};
+        if (state->pindexBestKnownBlock->nHeight > frontier_end) {
+            if (const CBlockIndex* frontier_block{state->pindexBestKnownBlock->GetAncestor(frontier_end)};
+                frontier_block && ShouldSkipFrontier(peer.m_id, *state, *frontier_block, GetTime<std::chrono::microseconds>())) {
+                min_height = frontier_end + 1;
+            }
+        }
+    }
+
+    FindNextBlocks(vBlocks, peer, state, pindexWalk, count, nWindowEnd, &m_chainman.ActiveChain(), &nodeStaller, min_height);
 }
 
 void PeerManagerImpl::TryDownloadingHistoricalBlocks(const Peer& peer, unsigned int count, std::vector<const CBlockIndex*>& vBlocks, const CBlockIndex *from_tip, const CBlockIndex* target_block)
@@ -1601,12 +1647,13 @@ void PeerManagerImpl::TryDownloadingHistoricalBlocks(const Peer& peer, unsigned 
     FindNextBlocks(vBlocks, peer, state, from_tip, count, std::min<int>(from_tip->nHeight + BLOCK_DOWNLOAD_WINDOW, target_block->nHeight));
 }
 
-void PeerManagerImpl::FindNextBlocks(std::vector<const CBlockIndex*>& vBlocks, const Peer& peer, CNodeState *state, const CBlockIndex *pindexWalk, unsigned int count, int nWindowEnd, const CChain* activeChain, NodeId* nodeStaller)
+void PeerManagerImpl::FindNextBlocks(std::vector<const CBlockIndex*>& vBlocks, const Peer& peer, CNodeState *state, const CBlockIndex *pindexWalk, unsigned int count, int nWindowEnd, const CChain* activeChain, NodeId* nodeStaller, int min_height)
 {
     std::vector<const CBlockIndex*> vToFetch;
     int nMaxHeight = std::min<int>(state->pindexBestKnownBlock->nHeight, nWindowEnd + 1);
     bool is_limited_peer = IsLimitedPeer(peer);
     NodeId waitingfor = -1;
+    bool skipped_frontier{false};
     while (pindexWalk->nHeight < nMaxHeight) {
         // Read up to 128 (or more, if more blocks than that are needed) successors of pindexWalk (towards
         // pindexBestKnownBlock) into vToFetch. We fetch 128, because CBlockIndex::GetAncestor may be as expensive
@@ -1653,7 +1700,7 @@ void PeerManagerImpl::FindNextBlocks(std::vector<const CBlockIndex*>& vBlocks, c
             // The block is not already downloaded, and not yet in flight.
             if (pindex->nHeight > nWindowEnd) {
                 // We reached the end of the window.
-                if (vBlocks.size() == 0 && waitingfor != peer.m_id) {
+                if (vBlocks.size() == 0 && !skipped_frontier && waitingfor != peer.m_id) {
                     // We aren't able to fetch anything, but we would be if the download window was one larger.
                     if (nodeStaller) *nodeStaller = waitingfor;
                 }
@@ -1662,6 +1709,12 @@ void PeerManagerImpl::FindNextBlocks(std::vector<const CBlockIndex*>& vBlocks, c
 
             // Don't request blocks that go further than what limited peers can provide
             if (is_limited_peer && (state->pindexBestKnownBlock->nHeight - pindex->nHeight >= static_cast<int>(NODE_NETWORK_LIMITED_MIN_BLOCKS) - 2 /* two blocks buffer for possible races */)) {
+                continue;
+            }
+
+            // Slow or unmeasured peers skip the IBD frontier when faster peers can serve it.
+            if (pindex->nHeight < min_height) {
+                skipped_frontier = true;
                 continue;
             }
 
