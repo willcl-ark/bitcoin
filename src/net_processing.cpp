@@ -200,6 +200,10 @@ static_assert(MAX_BLOCKTXN_DEPTH <= MIN_BLOCKS_TO_KEEP, "MAX_BLOCKTXN_DEPTH too 
  *  degree of disordering of blocks on disk (which make reindexing and pruning harder). We'll probably
  *  want to make this a per-peer adaptive value at some point. */
 static const unsigned int BLOCK_DOWNLOAD_WINDOW = 1024;
+/** Upper bound on the expanded IBD block download window when a larger -blockcache is configured. */
+static constexpr unsigned int MAX_IBD_DOWNLOAD_WINDOW{4096};
+/** Upper bound on the byte budget used to expand the IBD block download window for small blocks. */
+static constexpr size_t MAX_IBD_DOWNLOAD_WINDOW_BYTES{512 * 1024 * 1024};
 /** Block download timeout base, expressed in multiples of the block interval (i.e. 10 min) */
 static constexpr double BLOCK_DOWNLOAD_TIMEOUT_BASE = 1;
 /** Additional block download timeout per parallel downloading peer (i.e. 5 min) */
@@ -544,13 +548,13 @@ struct CNodeState {
     //! one more than it delivers in BLOCK_DOWNLOAD_QUEUE_TIME, bounded by both a per-peer byte
     //! budget and a block-count cap so small early blocks pipeline deeply without one peer
     //! monopolizing the download window.
-    int BlocksToAskFor() const
+    int BlocksToAskFor(int max_blocks = MAX_IBD_BLOCKS_IN_TRANSIT_PER_PEER) const
     {
         if (m_block_delivery_time == 0us) return 1;
         Assume(m_block_delivery_bytes > 0);
         const int64_t by_time{1 + std::chrono::microseconds{BLOCK_DOWNLOAD_QUEUE_TIME} / m_block_delivery_time};
         const int64_t by_bytes{std::max<int64_t>(1, static_cast<int64_t>(MAX_IBD_BYTES_IN_TRANSIT_PER_PEER / std::max<size_t>(1, m_block_delivery_bytes)))};
-        return static_cast<int>(std::min<int64_t>({by_time, by_bytes, MAX_IBD_BLOCKS_IN_TRANSIT_PER_PEER}));
+        return static_cast<int>(std::min<int64_t>({by_time, by_bytes, max_blocks}));
     }
     //! Time before which block requests should not be sent to this peer.
     std::chrono::microseconds m_block_download_paused_until{0us};
@@ -1106,6 +1110,10 @@ private:
     /** Return true if a slow IBD peer should temporarily stop receiving new block requests
      *  while enough faster peers are actively available to download. */
     bool ShouldPauseSlowIBDPeer(NodeId peer_id, const CNodeState& state, std::chrono::microseconds now) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
+    /** Return the effective IBD block download window size, scaling with -blockcache above the
+     *  default for unpruned nodes while staying bounded by recent block sizes. */
+    int IBDDownloadWindow() const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     /** Return a slow in-flight frontier block to hedge from `peer`, or nullptr if none qualifies. */
     const CBlockIndex* MaybeFindFrontierHedge(const Peer& peer, const CNodeState& state, std::chrono::microseconds current_time) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
@@ -1773,6 +1781,32 @@ bool PeerManagerImpl::ShouldPauseSlowIBDPeer(NodeId peer_id, const CNodeState& s
     return false;
 }
 
+int PeerManagerImpl::IBDDownloadWindow() const
+{
+    AssertLockHeld(cs_main);
+    if (m_chainman.m_blockman.IsPruneMode()) return BLOCK_DOWNLOAD_WINDOW;
+    const size_t cache_bytes{m_chainman.m_options.block_cache_bytes};
+    if (cache_bytes <= DEFAULT_BLOCK_CACHE_BYTES) return BLOCK_DOWNLOAD_WINDOW;
+
+    const size_t window_bytes{std::min(cache_bytes, MAX_IBD_DOWNLOAD_WINDOW_BYTES)};
+    const unsigned int cache_scaled_cap{static_cast<unsigned int>(std::min<uint64_t>(
+        MAX_IBD_DOWNLOAD_WINDOW,
+        (static_cast<uint64_t>(cache_bytes) * BLOCK_DOWNLOAD_WINDOW) / DEFAULT_BLOCK_CACHE_BYTES))};
+
+    size_t sum_bytes{0};
+    int measured{0};
+    for (const auto& [_, st] : m_node_states) {
+        if (st.m_block_delivery_bytes > 0) {
+            sum_bytes += st.m_block_delivery_bytes;
+            ++measured;
+        }
+    }
+    if (measured == 0) return static_cast<int>(cache_scaled_cap);
+    const size_t avg_bytes{std::max<size_t>(1, sum_bytes / measured)};
+    const uint64_t by_bytes{window_bytes / avg_bytes};
+    return static_cast<int>(std::clamp<uint64_t>(by_bytes, BLOCK_DOWNLOAD_WINDOW, cache_scaled_cap));
+}
+
 const CBlockIndex* PeerManagerImpl::MaybeFindFrontierHedge(const Peer& peer, const CNodeState& state, std::chrono::microseconds current_time)
 {
     AssertLockHeld(cs_main);
@@ -1895,7 +1929,8 @@ void PeerManagerImpl::FindNextBlocksToDownload(const Peer& peer, unsigned int co
     const CBlockIndex* const active_tip{m_chainman.ActiveTip()};
     const bool beyond_tip{active_tip && state->pindexLastCommonBlock->GetAncestor(active_tip->nHeight) == active_tip};
     const int window_base{beyond_tip ? active_tip->nHeight : state->pindexLastCommonBlock->nHeight};
-    int nWindowEnd = window_base + BLOCK_DOWNLOAD_WINDOW;
+    const int download_window{(beyond_tip && m_chainman.IsInitialBlockDownload()) ? IBDDownloadWindow() : static_cast<int>(BLOCK_DOWNLOAD_WINDOW)};
+    int nWindowEnd = window_base + download_window;
 
     int min_height{0};
     if (beyond_tip && m_chainman.IsInitialBlockDownload()) {
@@ -7318,7 +7353,8 @@ bool PeerManagerImpl::SendMessages(CNode& node)
                                current_time < state.m_ibd_slow_pause_until &&
                                ShouldPauseSlowIBDPeer(node.GetId(), state, current_time)};
         const bool can_request_blocks_from_peer{current_time >= state.m_block_download_paused_until && !slow_paused};
-        const int blocks_at_a_time{request_in_ibd ? state.BlocksToAskFor() : MAX_BLOCKS_IN_TRANSIT_PER_PEER};
+        const int max_ibd_blocks{request_in_ibd ? std::max(MAX_IBD_BLOCKS_IN_TRANSIT_PER_PEER, IBDDownloadWindow() / 8) : MAX_BLOCKS_IN_TRANSIT_PER_PEER};
+        const int blocks_at_a_time{request_in_ibd ? state.BlocksToAskFor(max_ibd_blocks) : MAX_BLOCKS_IN_TRANSIT_PER_PEER};
         auto get_inflight_budget = [&state, blocks_at_a_time]() {
             const auto on_the_wire{std::ranges::count_if(state.vBlocksInFlight, [](const QueuedBlock& block) { return !block.with_pool; })};
             return std::max(0, blocks_at_a_time - static_cast<int>(on_the_wire));

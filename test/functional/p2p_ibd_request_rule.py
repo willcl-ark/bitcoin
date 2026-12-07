@@ -136,6 +136,7 @@ class IBDRequestRuleTest(BitcoinTestFramework):
         assert node.getblockchaininfo()["initialblockdownload"]
 
         self.test_byte_budget()
+        self.test_scaled_blockcache_window()
 
     def test_byte_budget(self):
         self.log.info("Test that large IBD blocks are capped by the 64 MiB per-peer byte budget below 128 blocks")
@@ -181,6 +182,44 @@ class IBDRequestRuleTest(BitcoinTestFramework):
         self.wait_until(lambda: len(peer.outstanding()) == expected_cap)
         peer.sync_with_ping()
         assert_equal(len(peer.outstanding()), expected_cap)
+
+    def test_scaled_blockcache_window(self):
+        self.log.info("Test that larger -blockcache scales the IBD small-block cap while -prune keeps it at 128")
+        for extra_args, expected_cap in [
+            (["-blockcache=256"], 256),
+            (["-blockcache=256", "-prune=550"], MAX_IBD_BLOCKS_IN_TRANSIT_PER_PEER),
+        ]:
+            self.restart_node(0, extra_args=extra_args)
+            node = self.nodes[0]
+            self.mocktime = int(time.time())
+            node.setmocktime(self.mocktime)
+
+            initial_height = node.getblockcount()
+            prev_hash = int(node.getbestblockhash(), 16)
+            block_time = node.getblock(node.getbestblockhash())["time"] + 1
+            blocks = {}
+            headers = []
+            for offset in range(1, 300):
+                height = initial_height + offset
+                block = create_block(prev_hash, create_coinbase(height), ntime=block_time + offset)
+                block.solve()
+                blocks[block.hash_int] = block
+                headers.append(CBlockHeader(block))
+                prev_hash = block.hash_int
+
+            peer = node.add_p2p_connection(RequestCounter())
+            peer.send_without_ping(msg_headers(headers))
+            self.wait_until(lambda: len(peer.outstanding()) == 1)
+
+            first_hash = peer.outstanding()[0]
+            with p2p_lock:
+                peer.delivered += 1
+            peer.send_without_ping(msg_block(blocks[first_hash]))
+            peer.sync_with_ping()
+            peer.sync_with_ping()
+            self.wait_until(lambda: len(peer.outstanding()) == expected_cap)
+            peer.sync_with_ping()
+            assert_equal(len(peer.outstanding()), expected_cap)
 
 
 if __name__ == '__main__':
