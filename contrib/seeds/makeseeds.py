@@ -13,6 +13,7 @@ from pathlib import Path
 import random
 import re
 import sys
+import time
 from typing import Union
 
 asmap_dir = Path(__file__).parent.parent / "asmap"
@@ -27,6 +28,18 @@ MAX_SEEDS_PER_ASN = {
 }
 
 MIN_BLOCKS = 910000
+
+# Warn if a seed source's newest observation is older than this many days.
+MAX_SOURCE_AGE_DAYS = 30
+
+# Require at least 50% 30-day uptime for clearnet, onion and i2p; 10% for cjdns
+REQ_UPTIME = {
+    'ipv4': 50,
+    'ipv6': 50,
+    'onion': 50,
+    'i2p': 50,
+    'cjdns': 10,
+}
 
 # Must match SeedsServiceFlags() in src/protocol.h
 NODE_NETWORK = 1 << 0
@@ -204,10 +217,19 @@ def ip_stats(ips: list[dict]) -> str:
 
     return f"{hist['ipv4']:6d} {hist['ipv6']:6d} {hist['onion']:6d} {hist['i2p']:6d} {hist['cjdns']:6d}"
 
+def is_usable(ip: dict, minblocks: int) -> bool:
+    """Return whether a parsed entry passes all quality filters."""
+    return (
+        ip['blocks'] >= minblocks
+        and (ip['service'] & REQUIRED_SERVICE_FLAGS) == REQUIRED_SERVICE_FLAGS
+        and ip['uptime'] > REQ_UPTIME[ip['net']]
+        and PATTERN_AGENT.match(ip['agent']) is not None
+    )
+
 def parse_args():
     argparser = argparse.ArgumentParser(description='Generate a list of bitcoin node seed ip addresses.')
     argparser.add_argument("-a","--asmap", help='the location of the asmap asn database file (required)', required=True)
-    argparser.add_argument("-s","--seeds", help='the location of the DNS seeds file (required)', required=True)
+    argparser.add_argument("-s","--seeds", help='the location of one or more DNS seeds files (required)', action='extend', nargs='+', required=True)
     argparser.add_argument("-m", "--minblocks", help="The minimum number of blocks each node must have", default=MIN_BLOCKS, type=int)
     return argparser.parse_args()
 
@@ -220,9 +242,20 @@ def main():
     print('Done.', file=sys.stderr)
 
     print('Loading and parsing DNS seeds…', end='', file=sys.stderr, flush=True)
-    with open(args.seeds, 'r') as f:
-        lines = f.readlines()
-    ips = [parseline(line) for line in lines]
+    ips = []
+    source_stats: dict[str, dict] = {}
+    for seed_file in args.seeds:
+        with open(seed_file, 'r') as f:
+            parsed = [parseline(line) for line in f]
+        valid = [ip for ip in parsed if ip is not None]
+        for ip in valid:
+            ip['source'] = seed_file
+        source_stats[seed_file] = {
+            'parsed': len(valid),
+            'usable': sum(1 for ip in valid if is_usable(ip, args.minblocks)),
+            'newest': max((ip['lastsuccess'] for ip in valid), default=None),
+        }
+        ips.extend(parsed)
     random.shuffle(ips)
     print('Done.', file=sys.stderr)
 
@@ -240,15 +273,8 @@ def main():
     # Require service flags matching SeedsServiceFlags().
     ips = [ip for ip in ips if (ip['service'] & REQUIRED_SERVICE_FLAGS) == REQUIRED_SERVICE_FLAGS]
     print(f'{ip_stats(ips):s} Require service flags (NODE_NETWORK | NODE_WITNESS)', file=sys.stderr)
-    # Require at least 50% 30-day uptime for clearnet, onion and i2p; 10% for cjdns
-    req_uptime = {
-        'ipv4': 50,
-        'ipv6': 50,
-        'onion': 50,
-        'i2p': 50,
-        'cjdns': 10,
-    }
-    ips = [ip for ip in ips if ip['uptime'] > req_uptime[ip['net']]]
+    # Require minimum 30-day uptime.
+    ips = [ip for ip in ips if ip['uptime'] > REQ_UPTIME[ip['net']]]
     print(f'{ip_stats(ips):s} Require minimum uptime', file=sys.stderr)
     # Require a known and recent user agent.
     ips = [ip for ip in ips if PATTERN_AGENT.match(ip['agent'])]
@@ -261,6 +287,31 @@ def main():
     # Look up ASNs and limit results, both per ASN and globally.
     ips = filterbyasn(asmap, ips, MAX_SEEDS_PER_ASN, NSEEDS)
     print(f'{ip_stats(ips):s} Look up ASNs and limit results per ASN and per net', file=sys.stderr)
+
+    selected_by_source = collections.Counter(ip['source'] for ip in ips)
+    now = time.time()
+    print('\nSource summary:', file=sys.stderr)
+    for seed_file, stats in source_stats.items():
+        selected = selected_by_source[seed_file]
+        if stats['newest'] is not None:
+            age_days = (now - stats['newest']) / 86400
+            age_str = f'{age_days:.1f}d old'
+        else:
+            age_days = None
+            age_str = 'no valid entries'
+        print(
+            f"  {seed_file}: parsed={stats['parsed']}, usable={stats['usable']}, selected={selected}, newest={age_str}",
+            file=sys.stderr,
+        )
+        if stats['usable'] == 0:
+            print(f'WARNING: source "{seed_file}" has 0 usable entries', file=sys.stderr)
+        if age_days is not None and age_days > MAX_SOURCE_AGE_DAYS:
+            print(
+                f'WARNING: source "{seed_file}" newest entry is {age_days:.1f} days old '
+                f'(exceeds {MAX_SOURCE_AGE_DAYS} days)',
+                file=sys.stderr,
+            )
+
     # Sort the results by IP address (for deterministic output).
     ips.sort(key=lambda x: (x['net'], x['sortkey']))
     for ip in ips:
