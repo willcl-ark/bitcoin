@@ -144,7 +144,7 @@ static constexpr size_t MAX_IBD_BYTES_IN_TRANSIT_PER_PEER{64 * 1024 * 1024};
  *  even when blocks are small, so one peer cannot monopolize the download window. */
 static constexpr int MAX_IBD_BLOCKS_IN_TRANSIT_PER_PEER{128};
 /** Number of heights ahead of the download window base reserved for fast peers during IBD
- *  whenever faster peers are available to serve them. Matches MAX_CONNECT_WINDOW. */
+ *  whenever faster peers are available to serve them. */
 static constexpr int IBD_FRONTIER_WINDOW{64};
 /** Minimum smoothed block delivery time before a peer is considered slow and steered away
  *  from the IBD frontier. */
@@ -252,10 +252,8 @@ struct QueuedBlock {
      *  peer. The direct fetch after a headers message and the compact block path count every request of the
      *  peer, this one among them: they ask near the tip, where nothing is handed off. */
     bool with_pool{false};
-    /** Timestamp when this request was issued, for proactive frontier hedging. */
-    std::chrono::microseconds m_requested_time{0us};
     /** Whether this entry is a proactive duplicate frontier hedge request. */
-    bool m_hedged{false};
+    bool hedged{false};
 };
 
 /** The first of a peer's requested blocks that the peer is still to send: the one its download timeout is for. */
@@ -533,10 +531,9 @@ struct CNodeState {
     int BlocksToAskFor() const
     {
         if (m_block_delivery_time == 0us) return 1;
+        Assume(m_block_delivery_bytes > 0);
         const int64_t by_time{1 + std::chrono::microseconds{BLOCK_DOWNLOAD_QUEUE_TIME} / m_block_delivery_time};
-        const int64_t by_bytes{m_block_delivery_bytes > 0
-            ? std::max<int64_t>(1, static_cast<int64_t>(MAX_IBD_BYTES_IN_TRANSIT_PER_PEER / m_block_delivery_bytes))
-            : MAX_IBD_BLOCKS_IN_TRANSIT_PER_PEER};
+        const int64_t by_bytes{std::max<int64_t>(1, static_cast<int64_t>(MAX_IBD_BYTES_IN_TRANSIT_PER_PEER / std::max<size_t>(1, m_block_delivery_bytes)))};
         return static_cast<int>(std::min<int64_t>({by_time, by_bytes, MAX_IBD_BLOCKS_IN_TRANSIT_PER_PEER}));
     }
     //! Time before which block requests should not be sent to this peer.
@@ -1133,6 +1130,10 @@ private:
     BlockDownloadMap mapBlocksInFlight GUARDED_BY(cs_main);
     /** Number of active on-the-wire proactive frontier hedge requests. */
     size_t m_hedges_in_flight GUARDED_BY(cs_main){0};
+    /** Cumulative IBD hedge and duplicate block diagnostics. */
+    uint64_t m_hedges_issued GUARDED_BY(cs_main){0};
+    uint64_t m_duplicate_blocks_received GUARDED_BY(cs_main){0};
+    uint64_t m_duplicate_block_bytes GUARDED_BY(cs_main){0};
 
     /** When our tip was last updated. */
     std::atomic<std::chrono::seconds> m_last_tip_update{0s};
@@ -1512,7 +1513,7 @@ void PeerManagerImpl::RemoveBlockRequest(const uint256& hash, std::optional<Node
             // First block on the queue was received, update the start download time for the next one
             state.m_downloading_since = std::max(state.m_downloading_since, GetTime<std::chrono::microseconds>());
         }
-        if (list_it->m_hedged) {
+        if (list_it->hedged) {
             Assume(m_hedges_in_flight > 0);
             --m_hedges_in_flight;
         }
@@ -1555,8 +1556,11 @@ bool PeerManagerImpl::BlockRequested(NodeId nodeid, const CBlockIndex& block, st
 
     const auto now{GetTime<std::chrono::microseconds>()};
     std::list<QueuedBlock>::iterator it = state->vBlocksInFlight.insert(state->vBlocksInFlight.end(),
-            {&block, std::unique_ptr<PartiallyDownloadedBlock>(pit ? new PartiallyDownloadedBlock(&m_mempool) : nullptr), /*with_pool=*/false, now, hedged});
-    if (hedged) ++m_hedges_in_flight;
+            {&block, std::unique_ptr<PartiallyDownloadedBlock>(pit ? new PartiallyDownloadedBlock(&m_mempool) : nullptr), /*with_pool=*/false, hedged});
+    if (hedged) {
+        ++m_hedges_in_flight;
+        ++m_hedges_issued;
+    }
     if (state->vBlocksInFlight.size() == 1) {
         // We're starting a block download (batch) from this peer.
         m_peers_downloading_from++;
@@ -1710,8 +1714,8 @@ bool PeerManagerImpl::ShouldSkipFrontier(NodeId peer_id, const CNodeState& state
         fastest_other = std::min(fastest_other, other.m_block_delivery_time);
     }
     if (fastest_other == std::chrono::microseconds::max()) return false;
-    // Probe unmeasured peers on the tail while measured peers serve the frontier.
-    if (state.m_block_delivery_time == 0us) return true;
+    // Probe unmeasured peers on the tail only while a genuinely fast peer can serve the frontier.
+    if (state.m_block_delivery_time == 0us) return fastest_other <= IBD_FRONTIER_SLOW_MIN_TIME;
     return state.m_block_delivery_time > IBD_FRONTIER_SLOW_MIN_TIME &&
            state.m_block_delivery_time > fastest_other * IBD_FRONTIER_SLOW_FACTOR;
 }
@@ -1721,7 +1725,7 @@ const CBlockIndex* PeerManagerImpl::MaybeFindFrontierHedge(const Peer& peer, con
     AssertLockHeld(cs_main);
     if (m_hedges_in_flight >= MAX_CONCURRENT_HEDGES) return nullptr;
     if (state.m_block_delivery_time == 0us || state.m_stalling_since != 0us) return nullptr;
-    if (std::ranges::any_of(state.vBlocksInFlight, [](const QueuedBlock& b) { return b.m_hedged && !b.with_pool; })) return nullptr;
+    if (std::ranges::any_of(state.vBlocksInFlight, [](const QueuedBlock& b) { return b.hedged && !b.with_pool; })) return nullptr;
 
     ProcessBlockAvailability(peer.m_id);
     const CBlockIndex* const active_tip{m_chainman.ActiveTip()};
@@ -1762,11 +1766,12 @@ const CBlockIndex* PeerManagerImpl::MaybeFindFrontierHedge(const Peer& peer, con
 
         CNodeState* holder{State(holder_id)};
         if (!holder) continue;
+        // Only hedge the block currently at the head of the holder's wire queue, so blocks
+        // queued behind earlier on-pace deliveries in a batch do not trigger false hedges.
+        if (FirstOnTheWire(holder->vBlocksInFlight) != block_it) continue;
         // Let a holder that has already exceeded the stalling timeout be handled by the stalling path.
         if (holder->m_stalling_since != 0us && holder->m_stalling_since < current_time - stalling_timeout) continue;
-        const auto started{FirstOnTheWire(holder->vBlocksInFlight) == block_it
-            ? holder->m_downloading_since
-            : block_it->m_requested_time};
+        const auto started{holder->m_downloading_since};
         if (started == 0us || current_time < started) continue;
         if (current_time - started >= hedge_delay) {
             return pindex;
@@ -2106,6 +2111,10 @@ void PeerManagerImpl::FinalizeNode(const CNode& node)
         nSyncStarted--;
 
     for (const QueuedBlock& entry : state->vBlocksInFlight) {
+        if (entry.hedged) {
+            Assume(m_hedges_in_flight > 0);
+            --m_hedges_in_flight;
+        }
         auto range = mapBlocksInFlight.equal_range(entry.pindex->GetBlockHash());
         while (range.first != range.second) {
             auto [node_id, list_it] = range.first->second;
@@ -2132,6 +2141,7 @@ void PeerManagerImpl::FinalizeNode(const CNode& node)
     if (m_node_states.empty()) {
         // Do a consistency check after the last peer is removed.
         assert(mapBlocksInFlight.empty());
+        assert(m_hedges_in_flight == 0);
         assert(m_num_preferred_download_peers == 0);
         assert(m_peers_downloading_from == 0);
         assert(m_outbound_peers_with_protect_from_disconnect == 0);
@@ -4216,13 +4226,23 @@ bool PeerManagerImpl::HandOffBlock(Peer& peer, const CNode& pfrom, DataStream& r
         // The download timeout is for the first block the peer is still to send: where that was this block, its
         // time starts again for the next one.
         const auto in_flight{entry->second.second};
+        const bool already_arrived{(in_flight->pindex->nStatus & BLOCK_HAVE_DATA) != 0 ||
+            m_chainman.IsBlockBeingStored(*in_flight->pindex) ||
+            std::any_of(first, last, [&](const auto& e) { return e.second.first != peer.m_id && e.second.second->with_pool; })};
+        if (already_arrived) {
+            ++m_duplicate_blocks_received;
+            m_duplicate_block_bytes += block_bytes;
+            LogDebug(BCLog::NET, "Duplicate IBD block %s (%d) from peer=%d (%u bytes; total_dup=%u, dup_bytes=%u)\n",
+                hash.ToString(), in_flight->pindex->nHeight, peer.m_id, block_bytes,
+                m_duplicate_blocks_received, m_duplicate_block_bytes);
+        }
         if (FirstOnTheWire(state.vBlocksInFlight) == in_flight) {
             state.m_downloading_since = std::max(state.m_downloading_since, GetTime<std::chrono::microseconds>());
         }
-        if (in_flight->m_hedged) {
+        if (in_flight->hedged) {
             Assume(m_hedges_in_flight > 0);
             --m_hedges_in_flight;
-            in_flight->m_hedged = false;
+            in_flight->hedged = false;
         }
         in_flight->with_pool = true;
         // The peer delivered: it is not stalling.
@@ -7243,8 +7263,9 @@ bool PeerManagerImpl::SendMessages(CNode& node)
                 uint32_t nFetchFlags = GetFetchFlags(peer);
                 vGetData.emplace_back(MSG_BLOCK | nFetchFlags, hedge->GetBlockHash());
                 BlockRequested(node.GetId(), *hedge, /*pit=*/nullptr, /*hedged=*/true);
-                LogDebug(BCLog::NET, "Hedging frontier block %s (%d) peer=%d\n", hedge->GetBlockHash().ToString(),
-                    hedge->nHeight, node.GetId());
+                LogDebug(BCLog::NET, "Hedging frontier block %s (%d) peer=%d (issued=%u, inflight=%u, dup_blocks=%u, dup_bytes=%u)\n",
+                    hedge->GetBlockHash().ToString(), hedge->nHeight, node.GetId(),
+                    m_hedges_issued, m_hedges_in_flight, m_duplicate_blocks_received, m_duplicate_block_bytes);
             }
             for (const CBlockIndex *pindex : vToDownload) {
                 uint32_t nFetchFlags = GetFetchFlags(peer);
@@ -7253,7 +7274,7 @@ bool PeerManagerImpl::SendMessages(CNode& node)
                 LogDebug(BCLog::NET, "Requesting block %s (%d) peer=%d\n", pindex->GetBlockHash().ToString(),
                     pindex->nHeight, node.GetId());
             }
-            const bool no_regular_inflight{std::ranges::all_of(state.vBlocksInFlight, [](const QueuedBlock& b) { return b.m_hedged; })};
+            const bool no_regular_inflight{std::ranges::all_of(state.vBlocksInFlight, [](const QueuedBlock& b) { return b.hedged; })};
             if (no_regular_inflight && staller != -1) {
                 // The download window is measured from the connected tip, which in initial block download
                 // lags the blocks already stored: the verdict waits until the connector has nothing left to
