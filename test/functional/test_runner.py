@@ -286,6 +286,7 @@ BASE_SCRIPTS = [
     'p2p_tx_relay_rate_limit.py',
     'p2p_eviction.py',
     'p2p_outbound_eviction.py',
+    'p2p_ibd_frontier.py',
     'p2p_ibd_request_rule.py',
     'p2p_ibd_stalling.py --v1transport',
     'p2p_ibd_stalling.py --v2transport',
