@@ -132,8 +132,17 @@ static const unsigned int MAX_LOCATOR_SZ = 101;
 static const unsigned int MAX_INV_SZ = 50000;
 /** Limit to avoid sending big packets. Not used in processing incoming GETDATA for compatibility */
 static const unsigned int MAX_GETDATA_SZ = 1000;
-/** Number of blocks that can be requested at any given time from a single peer. */
+/** The most blocks requested at any given time from a single peer outside IBD. */
 static const int MAX_BLOCKS_IN_TRANSIT_PER_PEER = 16;
+/** Maximum bytes to keep in flight from a single peer during initial block download. */
+static constexpr size_t MAX_IBD_BYTES_IN_TRANSIT_PER_PEER{64 * 1024 * 1024};
+/** Maximum blocks to keep in flight from a single peer during initial block download,
+ *  even when blocks are small, so one peer cannot monopolize the download window. */
+static constexpr int MAX_IBD_BLOCKS_IN_TRANSIT_PER_PEER{128};
+/** In initial block download a peer has at most one block outstanding beyond those it delivers in this time,
+ *  going by the blocks it sent so far: the blocks asked of a peer are the lowest not yet asked for, and every
+ *  block downloaded above them waits for them. */
+static constexpr auto BLOCK_DOWNLOAD_QUEUE_TIME{2s};
 /** Default time during which a peer must stall block download progress before being disconnected.
  * the actual timeout is increased temporarily if peers are disconnected for hitting the timeout */
 static constexpr auto BLOCK_STALLING_TIMEOUT_DEFAULT{2s};
@@ -455,6 +464,28 @@ struct CNodeState {
     std::list<QueuedBlock> vBlocksInFlight;
     //! When the first entry in vBlocksInFlight started downloading. Don't care when vBlocksInFlight is empty.
     std::chrono::microseconds m_downloading_since{0us};
+    //! How long the peer took for a block of late, smoothed, or 0 before its first block.
+    std::chrono::microseconds m_block_delivery_time{0us};
+    //! Serialized size of a block delivered by this peer of late, smoothed, or 0 before its first block.
+    size_t m_block_delivery_bytes{0};
+    //! When the block the peer is sending started: the arrival of the block before it, or its request if the
+    //! peer had no block to send then.
+    std::chrono::microseconds m_block_delivery_since{0us};
+    //! The block started at its request: its time includes the request's round trip, which a block sent behind
+    //! another does not wait for.
+    bool m_block_delivery_from_request{false};
+    //! The blocks to have outstanding with the peer at a time in initial block download:
+    //! one more than it delivers in BLOCK_DOWNLOAD_QUEUE_TIME, bounded by both a per-peer byte
+    //! budget and a block-count cap so small early blocks pipeline deeply without one peer
+    //! monopolizing the download window.
+    int BlocksToAskFor() const
+    {
+        if (m_block_delivery_time == 0us) return 1;
+        Assume(m_block_delivery_bytes > 0);
+        const int64_t by_time{1 + std::chrono::microseconds{BLOCK_DOWNLOAD_QUEUE_TIME} / m_block_delivery_time};
+        const int64_t by_bytes{std::max<int64_t>(1, static_cast<int64_t>(MAX_IBD_BYTES_IN_TRANSIT_PER_PEER / std::max<size_t>(1, m_block_delivery_bytes)))};
+        return static_cast<int>(std::min<int64_t>({by_time, by_bytes, MAX_IBD_BLOCKS_IN_TRANSIT_PER_PEER}));
+    }
     //! Time before which block requests should not be sent to this peer.
     std::chrono::microseconds m_block_download_paused_until{0us};
     //! Whether we consider this a preferred download peer.
@@ -5129,6 +5160,7 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
             return;
         }
 
+        const size_t block_bytes{vRecv.size()};
         std::shared_ptr<CBlock> pblock = std::make_shared<CBlock>();
         vRecv >> TX_WITH_WITNESS(*pblock);
 
@@ -5153,6 +5185,28 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
             // Always process the block if we requested it, since we may
             // need it even when it's not a candidate for a new best tip.
             forceProcessing = IsBlockRequested(hash);
+            if (m_chainman.IsInitialBlockDownload()) {
+                const auto [first, last]{mapBlocksInFlight.equal_range(hash)};
+                const auto entry{std::find_if(first, last, [&](const auto& e) { return e.second.first == pfrom.GetId(); })};
+                if (entry != last) {
+                    CNodeState& state{*Assert(State(pfrom.GetId()))};
+                    const auto now{std::chrono::duration_cast<std::chrono::microseconds>(time_received.time_since_epoch())};
+                    if (state.m_block_delivery_since != 0us && now >= state.m_block_delivery_since) {
+                        auto took{now - state.m_block_delivery_since};
+                        if (state.m_block_delivery_from_request) {
+                            const NodeClock::duration min_ping{pfrom.m_min_ping_time.load()};
+                            if (min_ping != NodeClock::duration::max()) {
+                                took -= std::min(took, std::chrono::duration_cast<std::chrono::microseconds>(min_ping));
+                            }
+                        }
+                        took = std::max<std::chrono::microseconds>(took, 1us);
+                        state.m_block_delivery_time = state.m_block_delivery_time == 0us ? took : (3 * state.m_block_delivery_time + took) / 4;
+                    }
+                    state.m_block_delivery_bytes = state.m_block_delivery_bytes == 0 ? block_bytes : (3 * state.m_block_delivery_bytes + block_bytes) / 4;
+                    state.m_block_delivery_since = now;
+                    state.m_block_delivery_from_request = false;
+                }
+            }
             RemoveBlockRequest(hash, pfrom.GetId());
             // mapBlockSource is only used for punishing peers and setting
             // which peers send us compact blocks, so the race between here and
@@ -6544,13 +6598,15 @@ bool PeerManagerImpl::SendMessages(CNode& node)
         // Message: getdata (blocks)
         //
         std::vector<CInv> vGetData;
+        const bool request_in_ibd{m_chainman.IsInitialBlockDownload()};
         const bool can_request_blocks_from_peer{current_time >= state.m_block_download_paused_until};
-        if (CanServeBlocks(peer) && can_request_blocks_from_peer && ((sync_blocks_and_headers_from_peer && !IsLimitedPeer(peer)) || !m_chainman.IsInitialBlockDownload()) && state.vBlocksInFlight.size() < MAX_BLOCKS_IN_TRANSIT_PER_PEER) {
+        const int blocks_at_a_time{request_in_ibd ? state.BlocksToAskFor() : MAX_BLOCKS_IN_TRANSIT_PER_PEER};
+        auto get_inflight_budget = [&state, blocks_at_a_time]() {
+            return std::max(0, blocks_at_a_time - static_cast<int>(state.vBlocksInFlight.size()));
+        };
+        if (CanServeBlocks(peer) && can_request_blocks_from_peer && ((sync_blocks_and_headers_from_peer && !IsLimitedPeer(peer)) || !request_in_ibd) && get_inflight_budget() > 0) {
             std::vector<const CBlockIndex*> vToDownload;
             NodeId staller = -1;
-            auto get_inflight_budget = [&state]() {
-                return std::max(0, MAX_BLOCKS_IN_TRANSIT_PER_PEER - static_cast<int>(state.vBlocksInFlight.size()));
-            };
 
             // If there are multiple chainstates, download blocks for the
             // current chainstate first, to prioritize getting to network tip
@@ -6565,6 +6621,11 @@ bool PeerManagerImpl::SendMessages(CNode& node)
                     peer,
                     get_inflight_budget(),
                     vToDownload, from_tip, historical_blocks->second);
+            }
+            // The peer has nothing to send: the first of these blocks starts now.
+            if (!vToDownload.empty() && state.vBlocksInFlight.empty()) {
+                state.m_block_delivery_since = current_time;
+                state.m_block_delivery_from_request = true;
             }
             for (const CBlockIndex *pindex : vToDownload) {
                 uint32_t nFetchFlags = GetFetchFlags(peer);
