@@ -152,6 +152,14 @@ static constexpr auto IBD_FRONTIER_SLOW_MIN_TIME{250ms};
 /** Multiple of the fastest active IBD peer's delivery time above which a peer is steered to
  *  the tail of the download window. */
 static constexpr int IBD_FRONTIER_SLOW_FACTOR{3};
+/** Minimum smoothed block delivery time before a peer may be temporarily paused during IBD. */
+static constexpr auto IBD_SLOW_PAUSE_MIN_TIME{1s};
+/** Minimum multiple faster that other active IBD peers must be before pausing a slow peer. */
+static constexpr int IBD_SLOW_PAUSE_FACTOR{8};
+/** Minimum number of sufficiently faster active IBD peers required before pausing a slow peer. */
+static constexpr int IBD_SLOW_PAUSE_MIN_FAST_PEERS{4};
+/** Duration to pause new IBD block requests to an extreme slow peer before re-probing it. */
+static constexpr auto IBD_SLOW_PEER_COOLDOWN{60s};
 /** Number of heights ahead of the active tip eligible for proactive duplicate hedging when
  *  a single peer is holding a block on the wire. */
 static constexpr int IBD_HEDGE_WINDOW{16};
@@ -538,6 +546,8 @@ struct CNodeState {
     }
     //! Time before which block requests should not be sent to this peer.
     std::chrono::microseconds m_block_download_paused_until{0us};
+    //! Time before which IBD block requests are paused for a slow peer before re-probing.
+    std::chrono::microseconds m_ibd_slow_pause_until{0us};
     //! Whether we consider this a preferred download peer.
     bool fPreferredDownload{false};
     /** Whether this peer wants invs or cmpctblocks (when possible) for block announcements. */
@@ -1082,6 +1092,10 @@ private:
     /** Return true if a peer should avoid requesting blocks in the IBD frontier because faster
      *  peers are available to serve that range. */
     bool ShouldSkipFrontier(NodeId peer_id, const CNodeState& state, const CBlockIndex& frontier_block, std::chrono::microseconds now) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
+    /** Return true if a slow IBD peer should temporarily stop receiving new block requests
+     *  while enough faster peers are actively available to download. */
+    bool ShouldPauseSlowIBDPeer(NodeId peer_id, const CNodeState& state, std::chrono::microseconds now) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     /** Return a slow in-flight frontier block to hedge from `peer`, or nullptr if none qualifies. */
     const CBlockIndex* MaybeFindFrontierHedge(const Peer& peer, const CNodeState& state, std::chrono::microseconds current_time) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
@@ -1709,7 +1723,7 @@ bool PeerManagerImpl::ShouldSkipFrontier(NodeId peer_id, const CNodeState& state
         if (other_id == peer_id) continue;
         if (m_num_preferred_download_peers > 0 && !other.fPreferredDownload) continue;
         if (other.m_block_delivery_time == 0us) continue;
-        if (other.m_stalling_since != 0us || other.m_block_download_paused_until > now) continue;
+        if (other.m_stalling_since != 0us || other.m_block_download_paused_until > now || other.m_ibd_slow_pause_until > now) continue;
         if (!other.pindexBestKnownBlock || other.pindexBestKnownBlock->GetAncestor(frontier_block.nHeight) != &frontier_block) continue;
         fastest_other = std::min(fastest_other, other.m_block_delivery_time);
     }
@@ -1718,6 +1732,30 @@ bool PeerManagerImpl::ShouldSkipFrontier(NodeId peer_id, const CNodeState& state
     if (state.m_block_delivery_time == 0us) return fastest_other <= IBD_FRONTIER_SLOW_MIN_TIME;
     return state.m_block_delivery_time > IBD_FRONTIER_SLOW_MIN_TIME &&
            state.m_block_delivery_time > fastest_other * IBD_FRONTIER_SLOW_FACTOR;
+}
+
+bool PeerManagerImpl::ShouldPauseSlowIBDPeer(NodeId peer_id, const CNodeState& state, std::chrono::microseconds now) const
+{
+    AssertLockHeld(cs_main);
+    if (state.m_block_delivery_time <= IBD_SLOW_PAUSE_MIN_TIME) return false;
+    const CBlockIndex* const active_tip{m_chainman.ActiveTip()};
+    if (!active_tip) return false;
+
+    const auto fast_cutoff{state.m_block_delivery_time / IBD_SLOW_PAUSE_FACTOR};
+    int faster_peers{0};
+    for (const auto& [other_id, other] : m_node_states) {
+        if (other_id == peer_id) continue;
+        if (m_num_preferred_download_peers > 0 && !other.fPreferredDownload) continue;
+        if (other.m_block_delivery_time == 0us) continue;
+        if (other.m_stalling_since != 0us || other.m_block_download_paused_until > now || other.m_ibd_slow_pause_until > now) continue;
+        if (!other.pindexBestKnownBlock || other.pindexBestKnownBlock->nHeight <= active_tip->nHeight) continue;
+        if (other.pindexBestKnownBlock->nChainWork < active_tip->nChainWork ||
+            other.pindexBestKnownBlock->nChainWork < m_chainman.MinimumChainWork()) continue;
+        if (other.m_block_delivery_time < fast_cutoff) {
+            if (++faster_peers >= IBD_SLOW_PAUSE_MIN_FAST_PEERS) return true;
+        }
+    }
+    return false;
 }
 
 const CBlockIndex* PeerManagerImpl::MaybeFindFrontierHedge(const Peer& peer, const CNodeState& state, std::chrono::microseconds current_time)
@@ -4224,6 +4262,14 @@ bool PeerManagerImpl::HandOffBlock(Peer& peer, const CNode& pfrom, DataStream& r
         state.m_block_delivery_bytes = state.m_block_delivery_bytes == 0 ? block_bytes : (3 * state.m_block_delivery_bytes + block_bytes) / 4;
         state.m_block_delivery_since = now;
         state.m_block_delivery_from_request = false;
+        if (m_chainman.IsInitialBlockDownload() &&
+            state.m_ibd_slow_pause_until <= now &&
+            ShouldPauseSlowIBDPeer(peer.m_id, state, now)) {
+            state.m_ibd_slow_pause_until = now + IBD_SLOW_PEER_COOLDOWN;
+            LogDebug(BCLog::NET, "Pausing IBD block requests from slow peer=%d for %ds (delivery=%dms)\n",
+                peer.m_id, count_seconds(IBD_SLOW_PEER_COOLDOWN),
+                std::chrono::duration_cast<std::chrono::milliseconds>(state.m_block_delivery_time).count());
+        }
         if (limit < 1) return false;
         // The request stays until the block is stored; its place among the peer's requests is free from here on.
         // The download timeout is for the first block the peer is still to send: where that was this block, its
@@ -7230,11 +7276,19 @@ bool PeerManagerImpl::SendMessages(CNode& node)
         // Message: getdata (blocks)
         //
         std::vector<CInv> vGetData;
-        const bool can_request_blocks_from_peer{current_time >= state.m_block_download_paused_until};
         // Blocks the peer still has to send: not those with the receive pool (QueuedBlock::with_pool).
         // Whether this pass of requests is in initial block download (ChainstateManager::IsInitialBlockDownload()):
         // read once, for how many and for whom.
         const bool request_in_ibd{m_chainman.IsInitialBlockDownload()};
+        if (state.m_ibd_slow_pause_until != 0us && current_time >= state.m_ibd_slow_pause_until && state.vBlocksInFlight.empty()) {
+            state.m_ibd_slow_pause_until = 0us;
+            state.m_block_delivery_time = 0us;
+            state.m_block_delivery_bytes = 0;
+        }
+        const bool slow_paused{request_in_ibd &&
+                               current_time < state.m_ibd_slow_pause_until &&
+                               ShouldPauseSlowIBDPeer(node.GetId(), state, current_time)};
+        const bool can_request_blocks_from_peer{current_time >= state.m_block_download_paused_until && !slow_paused};
         const int blocks_at_a_time{request_in_ibd ? state.BlocksToAskFor() : MAX_BLOCKS_IN_TRANSIT_PER_PEER};
         auto get_inflight_budget = [&state, blocks_at_a_time]() {
             const auto on_the_wire{std::ranges::count_if(state.vBlocksInFlight, [](const QueuedBlock& block) { return !block.with_pool; })};

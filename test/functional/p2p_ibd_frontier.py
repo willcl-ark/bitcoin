@@ -64,6 +64,7 @@ class IBDFrontierTest(BitcoinTestFramework):
         self.test_frontier_assignment()
         self.test_frontier_hedging()
         self.test_hedge_disconnect_cleanup()
+        self.test_slow_peer_pause()
 
     def test_frontier_assignment(self):
         node = self.nodes[0]
@@ -208,6 +209,83 @@ class IBDFrontierTest(BitcoinTestFramework):
             hedger.peer_disconnect()
             hedger.wait_for_disconnect()
             self.wait_until(lambda: len(node.getpeerinfo()) == 1)
+
+        node.disconnect_p2ps()
+
+    def test_slow_peer_pause(self):
+        self.log.info("Test temporarily pausing slow IBD peers without disconnecting them")
+        self.restart_node(0)
+        node = self.nodes[0]
+        self.mocktime = int(time.time())
+        node.setmocktime(self.mocktime)
+
+        num_blocks = 600
+        blocks = {}
+        initial_height = node.getblockcount()
+        prev_hash = int(node.getbestblockhash(), 16)
+        block_time = node.getblock(node.getbestblockhash())["time"] + 1
+        headers = []
+        for offset in range(1, num_blocks + 1):
+            height = initial_height + offset
+            block = create_block(prev_hash, create_coinbase(height), ntime=block_time + offset)
+            block.solve()
+            blocks[block.hash_int] = block
+            headers.append(CBlockHeader(block))
+            prev_hash = block.hash_int
+
+        # Measure 4 fast peers (1us on frozen clock); 4 * 128 = 512 blocks requested, leaving 88 open.
+        fast_peers = []
+        for i in range(4):
+            peer = node.add_outbound_p2p_connection(ControlledPeer(), p2p_idx=i, connection_type="outbound-full-relay")
+            peer.send_and_ping(msg_headers(headers))
+            self.wait_until(lambda p=peer: len(p.outstanding()) > 0)
+            peer.deliver_one(blocks)
+            peer.sync_with_ping()
+            self.wait_until(lambda p=peer: len(p.outstanding()) > 1)
+            fast_peers.append(peer)
+
+        # Connect a slow peer (2s delivery), confirm it is paused without disconnecting.
+        slow_peer = node.add_outbound_p2p_connection(ControlledPeer(), p2p_idx=4, connection_type="outbound-full-relay")
+        slow_peer.send_and_ping(msg_headers(headers))
+        self.wait_until(lambda: len(slow_peer.outstanding()) == 1)
+        with node.assert_debug_log(expected_msgs=["Pausing IBD block requests from slow peer"]):
+            self.mocktime += 2
+            node.setmocktime(self.mocktime)
+            slow_peer.deliver_one(blocks)
+            slow_peer.sync_with_ping()
+        assert slow_peer.is_connected
+        assert_equal(len(slow_peer.outstanding()), 0)
+
+        # Dropping below 4 fast peers immediately unpauses the slow peer before the cooldown expires.
+        fast_peers[-1].peer_disconnect()
+        fast_peers[-1].wait_for_disconnect()
+        self.wait_until(lambda: len(node.getpeerinfo()) == 4)
+        slow_peer.sync_with_ping()
+        self.wait_until(lambda: len(slow_peer.outstanding()) > 0)
+
+        # Re-add a 4th fast peer and complete the slow peer's block; pause resumes until cooldown ends.
+        fourth_fast = node.add_outbound_p2p_connection(ControlledPeer(), p2p_idx=5, connection_type="outbound-full-relay")
+        fourth_fast.send_and_ping(msg_headers(headers))
+        self.wait_until(lambda: len(fourth_fast.outstanding()) > 0)
+        fourth_fast.deliver_one(blocks)
+        fourth_fast.sync_with_ping()
+        self.mocktime += 2
+        node.setmocktime(self.mocktime)
+        while slow_peer.outstanding():
+            slow_peer.deliver_one(blocks)
+        slow_peer.sync_with_ping()
+        assert slow_peer.is_connected
+        assert_equal(len(slow_peer.outstanding()), 0)
+
+        # After the 60s cooldown, the slow peer is probed with 1 block and rejoins once fast.
+        self.mocktime += 61
+        node.setmocktime(self.mocktime)
+        slow_peer.sync_with_ping()
+        self.wait_until(lambda: len(slow_peer.outstanding()) == 1)
+        slow_peer.deliver_one(blocks)
+        slow_peer.sync_with_ping()
+        self.wait_until(lambda: len(slow_peer.outstanding()) > 1)
+        assert slow_peer.is_connected
 
         node.disconnect_p2ps()
 
