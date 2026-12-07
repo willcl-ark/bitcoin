@@ -13,6 +13,7 @@
 #include <chainparams.h>
 #include <common/args.h>
 #include <common/netif.h>
+#include <common/system.h>
 #include <compat/compat.h>
 #include <consensus/consensus.h>
 #include <crypto/common.h>
@@ -54,6 +55,7 @@
 #include <exception>
 #include <functional>
 #include <ios>
+#include <latch>
 #include <list>
 #include <optional>
 #include <ranges>
@@ -2185,6 +2187,85 @@ void CConnman::SocketHandler()
     SocketHandlerListening(events_per_sock);
 }
 
+void CConnman::ServiceNode(CNode& node, bool send_set, bool recv_set, bool error_set)
+{
+    AssertLockNotHeld(m_total_bytes_sent_mutex);
+
+    if (send_set) {
+        // Send data
+        auto [bytes_sent, data_left] = WITH_LOCK(node.cs_vSend, return SocketSendData(node));
+        if (bytes_sent) {
+            RecordBytesSent(bytes_sent);
+
+            // If both receiving and (non-optimistic) sending were possible, we first attempt
+            // sending. If that succeeds, but does not fully drain the send queue, do not
+            // attempt to receive. This avoids needlessly queueing data if the remote peer
+            // is slow at receiving data, by means of TCP flow control. We only do this when
+            // sending actually succeeded to make sure progress is always made; otherwise a
+            // deadlock would be possible when both sides have data to send, but neither is
+            // receiving.
+            if (data_left) recv_set = false;
+        }
+    }
+
+    if (recv_set || error_set) {
+        // Drain up to MAX_RECV_PER_CYCLE per ready peer per poll cycle so fast streams
+        // assemble full packets and decrypt in parallel across socket workers instead of
+        // bouncing through poll() every 64 KiB.
+        static constexpr size_t RECV_BUF_SIZE{0x10000};
+        static constexpr size_t MAX_RECV_PER_CYCLE{512 * 1024};
+        uint8_t pchBuf[RECV_BUF_SIZE];
+        size_t total_read{0};
+        while (total_read < MAX_RECV_PER_CYCLE && (total_read == 0 || !node.fPauseRecv) && !node.fDisconnect && !m_interrupt_net->interrupted()) {
+            int nBytes{0};
+            {
+                LOCK(node.m_sock_mutex);
+                if (!node.m_sock) {
+                    break;
+                }
+                nBytes = node.m_sock->Recv(pchBuf, sizeof(pchBuf), MSG_DONTWAIT);
+            }
+            if (nBytes > 0) {
+                bool notify{false};
+                if (!node.ReceiveMsgBytes({pchBuf, static_cast<size_t>(nBytes)}, notify)) {
+                    LogDebug(BCLog::NET,
+                        "receiving message bytes failed, %s",
+                        node.DisconnectMsg()
+                    );
+                    node.CloseSocketDisconnect();
+                    break;
+                }
+                RecordBytesRecv(nBytes);
+                total_read += static_cast<size_t>(nBytes);
+                if (notify) {
+                    node.MarkReceivedMsgsForProcessing();
+                    WakeMessageHandler();
+                }
+                if (static_cast<size_t>(nBytes) < sizeof(pchBuf)) {
+                    break;
+                }
+            } else if (nBytes == 0) {
+                // socket closed gracefully
+                if (!node.fDisconnect) {
+                    LogDebug(BCLog::NET, "socket closed, %s", node.DisconnectMsg());
+                }
+                node.CloseSocketDisconnect();
+                break;
+            } else {
+                // error
+                int nErr = WSAGetLastError();
+                if (nErr != WSAEWOULDBLOCK && nErr != WSAEMSGSIZE && nErr != WSAEINTR && nErr != WSAEINPROGRESS) {
+                    if (!node.fDisconnect) {
+                        LogDebug(BCLog::NET, "socket recv error, %s: %s", node.DisconnectMsg(), NetworkErrorString(nErr));
+                    }
+                    node.CloseSocketDisconnect();
+                }
+                break;
+            }
+        }
+    }
+}
+
 void CConnman::SocketHandlerConnected(const std::vector<CNode*>& nodes,
                                       const Sock::EventsPerSock& events_per_sock)
 {
@@ -2192,17 +2273,23 @@ void CConnman::SocketHandlerConnected(const std::vector<CNode*>& nodes,
 
     const auto now{NodeClock::now()};
 
+    struct ReadyNode {
+        CNode* node;
+        bool send_set;
+        bool recv_set;
+        bool error_set;
+    };
+    std::vector<ReadyNode> ready;
+    ready.reserve(nodes.size());
+
     for (CNode* pnode : nodes) {
         if (m_interrupt_net->interrupted()) {
             return;
         }
 
-        //
-        // Receive
-        //
-        bool recvSet = false;
-        bool sendSet = false;
-        bool errorSet = false;
+        bool recv_set{false};
+        bool send_set{false};
+        bool error_set{false};
         {
             LOCK(pnode->m_sock_mutex);
             if (!pnode->m_sock) {
@@ -2210,81 +2297,59 @@ void CConnman::SocketHandlerConnected(const std::vector<CNode*>& nodes,
             }
             const auto it = events_per_sock.find(pnode->m_sock);
             if (it != events_per_sock.end()) {
-                recvSet = it->second.occurred & Sock::RecvEvent;
-                sendSet = it->second.occurred & Sock::SendEvent;
-                errorSet = it->second.occurred & Sock::ErrorEvent;
+                recv_set = it->second.occurred & Sock::RecvEvent;
+                send_set = it->second.occurred & Sock::SendEvent;
+                error_set = it->second.occurred & Sock::ErrorEvent;
             }
         }
 
-        if (sendSet) {
-            // Send data
-            auto [bytes_sent, data_left] = WITH_LOCK(pnode->cs_vSend, return SocketSendData(*pnode));
-            if (bytes_sent) {
-                RecordBytesSent(bytes_sent);
-
-                // If both receiving and (non-optimistic) sending were possible, we first attempt
-                // sending. If that succeeds, but does not fully drain the send queue, do not
-                // attempt to receive. This avoids needlessly queueing data if the remote peer
-                // is slow at receiving data, by means of TCP flow control. We only do this when
-                // sending actually succeeded to make sure progress is always made; otherwise a
-                // deadlock would be possible when both sides have data to send, but neither is
-                // receiving.
-                if (data_left) recvSet = false;
-            }
+        if (send_set || recv_set || error_set) {
+            ready.push_back({pnode, send_set, recv_set, error_set});
+        } else if (InactivityCheck(*pnode, now)) {
+            pnode->fDisconnect = true;
         }
-
-        if (recvSet || errorSet)
-        {
-            // typical socket buffer is 8K-64K
-            uint8_t pchBuf[0x10000];
-            int nBytes = 0;
-            {
-                LOCK(pnode->m_sock_mutex);
-                if (!pnode->m_sock) {
-                    continue;
-                }
-                nBytes = pnode->m_sock->Recv(pchBuf, sizeof(pchBuf), MSG_DONTWAIT);
-            }
-            if (nBytes > 0)
-            {
-                bool notify = false;
-                if (!pnode->ReceiveMsgBytes({pchBuf, (size_t)nBytes}, notify)) {
-                    LogDebug(BCLog::NET,
-                        "receiving message bytes failed, %s",
-                        pnode->DisconnectMsg()
-                    );
-                    pnode->CloseSocketDisconnect();
-                }
-                RecordBytesRecv(nBytes);
-                if (notify) {
-                    pnode->MarkReceivedMsgsForProcessing();
-                    WakeMessageHandler();
-                }
-            }
-            else if (nBytes == 0)
-            {
-                // socket closed gracefully
-                if (!pnode->fDisconnect) {
-                    LogDebug(BCLog::NET, "socket closed, %s", pnode->DisconnectMsg());
-                }
-                pnode->CloseSocketDisconnect();
-            }
-            else if (nBytes < 0)
-            {
-                // error
-                int nErr = WSAGetLastError();
-                if (nErr != WSAEWOULDBLOCK && nErr != WSAEMSGSIZE && nErr != WSAEINTR && nErr != WSAEINPROGRESS)
-                {
-                    if (!pnode->fDisconnect) {
-                        LogDebug(BCLog::NET, "socket recv error, %s: %s", pnode->DisconnectMsg(), NetworkErrorString(nErr));
-                    }
-                    pnode->CloseSocketDisconnect();
-                }
-            }
-        }
-
-        if (InactivityCheck(*pnode, now)) pnode->fDisconnect = true;
     }
+
+    if (ready.size() <= 1 || m_socket_pool.WorkersCount() == 0) {
+        for (const ReadyNode& r : ready) {
+            if (m_interrupt_net->interrupted()) {
+                return;
+            }
+            ServiceNode(*r.node, r.send_set, r.recv_set, r.error_set);
+            if (InactivityCheck(*r.node, now)) r.node->fDisconnect = true;
+        }
+        return;
+    }
+
+    // Fan out ready peers across socket worker threads so per-peer socket IO,
+    // BIP324 ChaCha20-Poly1305 decryption, and V1 checksum hashing run in parallel.
+    // All nodes remain referenced by the caller's NodesSnapshot until the latch finishes.
+    auto done{std::make_shared<std::latch>(static_cast<std::ptrdiff_t>(ready.size() - 1))};
+    std::vector<std::function<void()>> tasks;
+    tasks.reserve(ready.size() - 1);
+    for (size_t i{1}; i < ready.size(); ++i) {
+        const ReadyNode r{ready[i]};
+        tasks.emplace_back([this, r, now, done]() noexcept {
+            ServiceNode(*r.node, r.send_set, r.recv_set, r.error_set);
+            if (InactivityCheck(*r.node, now)) r.node->fDisconnect = true;
+            done->count_down();
+        });
+    }
+    if (!m_socket_pool.Submit(std::move(tasks))) {
+        for (const ReadyNode& r : ready) {
+            if (m_interrupt_net->interrupted()) {
+                return;
+            }
+            ServiceNode(*r.node, r.send_set, r.recv_set, r.error_set);
+            if (InactivityCheck(*r.node, now)) r.node->fDisconnect = true;
+        }
+        return;
+    }
+
+    ServiceNode(*ready[0].node, ready[0].send_set, ready[0].recv_set, ready[0].error_set);
+    if (InactivityCheck(*ready[0].node, now)) ready[0].node->fDisconnect = true;
+    while (m_socket_pool.ProcessTask()) {}
+    done->wait();
 }
 
 void CConnman::SocketHandlerListening(const Sock::EventsPerSock& events_per_sock)
@@ -3692,6 +3757,10 @@ bool CConnman::Start(CScheduler& scheduler, const Options& connOptions)
         fMsgProcWake = false;
     }
 
+    // Start socket IO and transport decryption workers before the socket handler loop.
+    const int socket_workers{std::clamp(GetNumCores() / 2, 2, 8)};
+    m_socket_pool.Start(socket_workers);
+
     // Send and receive from sockets, accept connections
     threadSocketHandler = std::thread(&util::TraceThread, "net", [this] { ThreadSocketHandler(); });
 
@@ -3802,6 +3871,7 @@ void CConnman::StopThreads()
         threadDNSAddressSeed.join();
     if (threadSocketHandler.joinable())
         threadSocketHandler.join();
+    m_socket_pool.Stop();
 }
 
 void CConnman::StopNodes()
