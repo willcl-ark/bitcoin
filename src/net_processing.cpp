@@ -152,8 +152,12 @@ static constexpr auto IBD_FRONTIER_SLOW_MIN_TIME{250ms};
 /** Multiple of the fastest active IBD peer's delivery time above which a peer is steered to
  *  the tail of the download window. */
 static constexpr int IBD_FRONTIER_SLOW_FACTOR{3};
-/** Minimum smoothed block delivery time before a peer may be temporarily paused during IBD. */
-static constexpr auto IBD_SLOW_PAUSE_MIN_TIME{1s};
+/** Minimum smoothed block delivery time before a peer may be temporarily paused during IBD
+ *  when blocks are small (<= 100 KB); for larger blocks the floor scales at 1 MB/s. */
+static constexpr auto IBD_SLOW_PAUSE_MIN_TIME{100ms};
+/** Minimum delivery rate (bytes/sec) below which a slow IBD peer may be paused when enough
+ *  faster peers are available. */
+static constexpr size_t IBD_SLOW_PAUSE_RATE_BPS{1'000'000};
 /** Minimum multiple faster that other active IBD peers must be before pausing a slow peer. */
 static constexpr int IBD_SLOW_PAUSE_FACTOR{8};
 /** Minimum number of sufficiently faster active IBD peers required before pausing a slow peer. */
@@ -165,8 +169,10 @@ static constexpr auto IBD_SLOW_PEER_COOLDOWN_MAX{5min};
 /** Number of heights ahead of the active tip eligible for proactive duplicate hedging when
  *  a single peer is holding a block on the wire. */
 static constexpr int IBD_HEDGE_WINDOW{16};
-/** Minimum wait before hedging a frontier block from a faster peer. */
-static constexpr auto IBD_HEDGE_MIN_DELAY{1s};
+/** Minimum wait before hedging a small frontier block from a faster peer. */
+static constexpr auto IBD_HEDGE_MIN_DELAY{250ms};
+/** Maximum rate-derived wait floor before hedging a large frontier block (e.g. >= 2 MB). */
+static constexpr auto IBD_HEDGE_MAX_DELAY{2s};
 /** Multiple of the requester's smoothed block delivery time before hedging a slow frontier
  *  block. */
 static constexpr int IBD_HEDGE_DELIVERY_FACTOR{4};
@@ -1741,7 +1747,12 @@ bool PeerManagerImpl::ShouldSkipFrontier(NodeId peer_id, const CNodeState& state
 bool PeerManagerImpl::ShouldPauseSlowIBDPeer(NodeId peer_id, const CNodeState& state, std::chrono::microseconds now) const
 {
     AssertLockHeld(cs_main);
-    if (state.m_block_delivery_time <= IBD_SLOW_PAUSE_MIN_TIME) return false;
+    const auto rate_floor{std::chrono::microseconds{
+        static_cast<int64_t>(state.m_block_delivery_bytes) * 1'000'000 / static_cast<int64_t>(IBD_SLOW_PAUSE_RATE_BPS)}};
+    const auto min_pause_time{std::max(
+        std::chrono::duration_cast<std::chrono::microseconds>(IBD_SLOW_PAUSE_MIN_TIME),
+        rate_floor)};
+    if (state.m_block_delivery_time <= min_pause_time) return false;
     const CBlockIndex* const active_tip{m_chainman.ActiveTip()};
     if (!active_tip) return false;
 
@@ -1794,9 +1805,7 @@ const CBlockIndex* PeerManagerImpl::MaybeFindFrontierHedge(const Peer& peer, con
     if (ShouldSkipFrontier(peer.m_id, state, *frontier.back(), current_time)) return nullptr;
 
     const auto stalling_timeout{m_block_stalling_timeout.load()};
-    const auto hedge_delay{std::max(
-        std::chrono::duration_cast<std::chrono::microseconds>(IBD_HEDGE_MIN_DELAY),
-        state.m_block_delivery_time * IBD_HEDGE_DELIVERY_FACTOR)};
+    const auto delivery_hedge_delay{state.m_block_delivery_time * IBD_HEDGE_DELIVERY_FACTOR};
 
     for (const CBlockIndex* pindex : frontier) {
         if (!pindex->IsValid(BLOCK_VALID_TREE)) return nullptr;
@@ -1819,6 +1828,12 @@ const CBlockIndex* PeerManagerImpl::MaybeFindFrontierHedge(const Peer& peer, con
         if (holder->m_stalling_since != 0us && holder->m_stalling_since < current_time - stalling_timeout) continue;
         const auto started{holder->m_downloading_since};
         if (started == 0us || current_time < started) continue;
+        const size_t expected_bytes{holder->m_block_delivery_bytes > 0 ? holder->m_block_delivery_bytes : state.m_block_delivery_bytes};
+        const auto rate_delay{std::clamp(
+            std::chrono::microseconds{static_cast<int64_t>(expected_bytes) * 1'000'000 / static_cast<int64_t>(IBD_SLOW_PAUSE_RATE_BPS)},
+            std::chrono::duration_cast<std::chrono::microseconds>(IBD_HEDGE_MIN_DELAY),
+            std::chrono::duration_cast<std::chrono::microseconds>(IBD_HEDGE_MAX_DELAY))};
+        const auto hedge_delay{std::max(rate_delay, delivery_hedge_delay)};
         if (current_time - started >= hedge_delay) {
             return pindex;
         }
