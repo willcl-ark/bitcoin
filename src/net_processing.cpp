@@ -150,6 +150,17 @@ static constexpr auto IBD_FRONTIER_SLOW_MIN_TIME{250ms};
 static constexpr int IBD_FRONTIER_SLOW_FACTOR{3};
 /** Minimum expected delivery rate (bytes/sec) used to scale IBD hedge and slow-peer floors by block size. */
 static constexpr size_t IBD_SLOW_RATE_BPS{1'000'000};
+/** Minimum smoothed block delivery time before a peer may be temporarily paused during IBD
+ *  when blocks are small (<= 100 KB); for larger blocks the floor scales at 1 MB/s. */
+static constexpr auto IBD_SLOW_PAUSE_MIN_TIME{100ms};
+/** Minimum multiple faster that other active IBD peers must be before pausing a slow peer. */
+static constexpr int IBD_SLOW_PAUSE_FACTOR{8};
+/** Minimum number of sufficiently faster active IBD peers required before pausing a slow peer. */
+static constexpr int IBD_SLOW_PAUSE_MIN_FAST_PEERS{4};
+/** Initial duration to pause new IBD block requests to an extreme slow peer before re-probing it. */
+static constexpr auto IBD_SLOW_PEER_COOLDOWN{60s};
+/** Maximum backed-off duration to pause new IBD block requests to a persistently slow peer. */
+static constexpr auto IBD_SLOW_PEER_COOLDOWN_MAX{5min};
 /** Number of heights ahead of the active tip eligible for proactive duplicate hedging when
  *  a single peer is holding a block on the wire. */
 static constexpr int IBD_HEDGE_WINDOW{16};
@@ -513,6 +524,10 @@ struct CNodeState {
     }
     //! Time before which block requests should not be sent to this peer.
     std::chrono::microseconds m_block_download_paused_until{0us};
+    //! Time before which IBD block requests are paused for a slow peer before re-probing.
+    std::chrono::microseconds m_ibd_slow_pause_until{0us};
+    //! Next pause duration if this peer remains slow after re-probing (doubles up to IBD_SLOW_PEER_COOLDOWN_MAX).
+    std::chrono::seconds m_ibd_slow_pause_duration{IBD_SLOW_PEER_COOLDOWN};
     //! Whether we consider this a preferred download peer.
     bool fPreferredDownload{false};
     /** Whether this peer wants invs or cmpctblocks (when possible) for block announcements. */
@@ -1058,6 +1073,10 @@ private:
      *  because a faster active peer can serve it. */
     bool ShouldSkipFrontier(NodeId peer_id, const CNodeState& state, const CBlockIndex& frontier_block, std::chrono::microseconds now) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
+    /** Return true if an IBD peer is far slower than enough faster active peers to pause
+     *  new block requests temporarily without disconnecting it. */
+    bool ShouldPauseSlowIBDPeer(NodeId peer_id, const CNodeState& state, std::chrono::microseconds now) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
     /** Return a frontier block currently held at the head of another peer's wire queue that
      *  has waited long enough to be proactively hedged from this faster peer, or nullptr. */
     const CBlockIndex* MaybeFindFrontierHedge(const Peer& peer, const CNodeState& state, std::chrono::microseconds current_time) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
@@ -1574,7 +1593,7 @@ bool PeerManagerImpl::ShouldSkipFrontier(NodeId peer_id, const CNodeState& state
         if (other_id == peer_id) continue;
         if (m_num_preferred_download_peers > 0 && !other.fPreferredDownload) continue;
         if (other.m_block_delivery_time == 0us) continue;
-        if (other.m_stalling_since != 0us || other.m_block_download_paused_until > now) continue;
+        if (other.m_stalling_since != 0us || other.m_block_download_paused_until > now || other.m_ibd_slow_pause_until > now) continue;
         if (!other.pindexBestKnownBlock || other.pindexBestKnownBlock->GetAncestor(frontier_block.nHeight) != &frontier_block) continue;
         fastest_other = std::min(fastest_other, other.m_block_delivery_time);
     }
@@ -1583,6 +1602,35 @@ bool PeerManagerImpl::ShouldSkipFrontier(NodeId peer_id, const CNodeState& state
     if (state.m_block_delivery_time == 0us) return fastest_other <= IBD_FRONTIER_SLOW_MIN_TIME;
     return state.m_block_delivery_time > IBD_FRONTIER_SLOW_MIN_TIME &&
            state.m_block_delivery_time > fastest_other * IBD_FRONTIER_SLOW_FACTOR;
+}
+
+bool PeerManagerImpl::ShouldPauseSlowIBDPeer(NodeId peer_id, const CNodeState& state, std::chrono::microseconds now) const
+{
+    AssertLockHeld(cs_main);
+    const auto rate_floor{std::chrono::microseconds{
+        static_cast<int64_t>(state.m_block_delivery_bytes) * 1'000'000 / static_cast<int64_t>(IBD_SLOW_RATE_BPS)}};
+    const auto min_pause_time{std::max(
+        std::chrono::duration_cast<std::chrono::microseconds>(IBD_SLOW_PAUSE_MIN_TIME),
+        rate_floor)};
+    if (state.m_block_delivery_time <= min_pause_time) return false;
+    const CBlockIndex* const active_tip{m_chainman.ActiveTip()};
+    if (!active_tip) return false;
+
+    const auto fast_cutoff{state.m_block_delivery_time / IBD_SLOW_PAUSE_FACTOR};
+    int faster_peers{0};
+    for (const auto& [other_id, other] : m_node_states) {
+        if (other_id == peer_id) continue;
+        if (m_num_preferred_download_peers > 0 && !other.fPreferredDownload) continue;
+        if (other.m_block_delivery_time == 0us) continue;
+        if (other.m_stalling_since != 0us || other.m_block_download_paused_until > now || other.m_ibd_slow_pause_until > now) continue;
+        if (!other.pindexBestKnownBlock || other.pindexBestKnownBlock->nHeight <= active_tip->nHeight) continue;
+        if (other.pindexBestKnownBlock->nChainWork < active_tip->nChainWork ||
+            other.pindexBestKnownBlock->nChainWork < m_chainman.MinimumChainWork()) continue;
+        if (other.m_block_delivery_time < fast_cutoff) {
+            if (++faster_peers >= IBD_SLOW_PAUSE_MIN_FAST_PEERS) return true;
+        }
+    }
+    return false;
 }
 
 const CBlockIndex* PeerManagerImpl::MaybeFindFrontierHedge(const Peer& peer, const CNodeState& state, std::chrono::microseconds current_time)
@@ -5363,6 +5411,20 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
                     state.m_block_delivery_bytes = state.m_block_delivery_bytes == 0 ? block_bytes : (3 * state.m_block_delivery_bytes + block_bytes) / 4;
                     state.m_block_delivery_since = now;
                     state.m_block_delivery_from_request = false;
+                    if (state.m_ibd_slow_pause_until <= now) {
+                        if (ShouldPauseSlowIBDPeer(pfrom.GetId(), state, now)) {
+                            const auto pause_duration{state.m_ibd_slow_pause_duration};
+                            state.m_ibd_slow_pause_until = now + pause_duration;
+                            state.m_ibd_slow_pause_duration = std::min(
+                                pause_duration * 2,
+                                std::chrono::duration_cast<std::chrono::seconds>(IBD_SLOW_PEER_COOLDOWN_MAX));
+                            LogDebug(BCLog::NET, "Pausing IBD block requests from slow peer=%d for %ds (delivery=%dms)\n",
+                                pfrom.GetId(), count_seconds(pause_duration),
+                                std::chrono::duration_cast<std::chrono::milliseconds>(state.m_block_delivery_time).count());
+                        } else {
+                            state.m_ibd_slow_pause_duration = IBD_SLOW_PEER_COOLDOWN;
+                        }
+                    }
                 }
             }
             RemoveBlockRequest(hash, pfrom.GetId());
@@ -6757,7 +6819,15 @@ bool PeerManagerImpl::SendMessages(CNode& node)
         //
         std::vector<CInv> vGetData;
         const bool request_in_ibd{m_chainman.IsInitialBlockDownload()};
-        const bool can_request_blocks_from_peer{current_time >= state.m_block_download_paused_until};
+        if (state.m_ibd_slow_pause_until != 0us && current_time >= state.m_ibd_slow_pause_until && state.vBlocksInFlight.empty()) {
+            state.m_ibd_slow_pause_until = 0us;
+            state.m_block_delivery_time = 0us;
+            state.m_block_delivery_bytes = 0;
+        }
+        const bool slow_paused{request_in_ibd &&
+                               current_time < state.m_ibd_slow_pause_until &&
+                               ShouldPauseSlowIBDPeer(node.GetId(), state, current_time)};
+        const bool can_request_blocks_from_peer{current_time >= state.m_block_download_paused_until && !slow_paused};
         const int blocks_at_a_time{request_in_ibd ? state.BlocksToAskFor() : MAX_BLOCKS_IN_TRANSIT_PER_PEER};
         auto get_inflight_budget = [&state, blocks_at_a_time]() {
             return std::max(0, blocks_at_a_time - static_cast<int>(state.vBlocksInFlight.size()));
