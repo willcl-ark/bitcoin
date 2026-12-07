@@ -178,6 +178,12 @@ static constexpr auto IBD_HEDGE_MAX_DELAY{2s};
 static constexpr int IBD_HEDGE_DELIVERY_FACTOR{4};
 /** Maximum concurrent duplicate frontier hedge requests across all peers. */
 static constexpr size_t MAX_CONCURRENT_HEDGES{4};
+/** Maximum concurrent peers allowed to run initial headers sync when a much lower-latency
+ *  peer connects after a high-RTT peer started initial sync. */
+static constexpr int MAX_CONCURRENT_INITIAL_HEADERS_SYNC{3};
+/** Minimum RTT of the fastest active initial headers sync peer before allowing a much
+ *  lower-latency peer to start initial headers sync in parallel. */
+static constexpr auto INITIAL_HEADERS_SYNC_SLOW_PING{60ms};
 /** In initial block download a peer has at most one block outstanding beyond those it delivers in this time,
  *  going by the blocks it sent so far: the blocks asked of a peer are the lowest not yet asked for, and every
  *  block downloaded above them waits for them. */
@@ -529,6 +535,8 @@ struct CNodeState {
     const CBlockIndex* pindexBestHeaderSent{nullptr};
     //! Whether we've started headers synchronization with this peer.
     bool fSyncStarted{false};
+    //! Minimum measured ping latency for this peer (cached under cs_main from CNode::m_min_ping_time).
+    std::chrono::microseconds m_min_ping{std::chrono::microseconds::max()};
     //! Since when we're stalling block download progress (in microseconds), or 0.
     std::chrono::microseconds m_stalling_since{0us};
     std::list<QueuedBlock> vBlocksInFlight;
@@ -6923,6 +6931,9 @@ bool PeerManagerImpl::SendMessages(CNode& node)
         LOCK(cs_main);
 
         CNodeState &state = *State(node.GetId());
+        if (const auto min_ping{node.m_min_ping_time.load()}; min_ping != NodeClock::duration::max()) {
+            state.m_min_ping = std::chrono::duration_cast<std::chrono::microseconds>(min_ping);
+        }
 
         // Start block sync
         if (m_chainman.m_best_header == nullptr) {
@@ -6951,8 +6962,24 @@ bool PeerManagerImpl::SendMessages(CNode& node)
         }
 
         if (!state.fSyncStarted && CanServeBlocks(peer) && !m_chainman.m_blockman.LoadingBlocks()) {
-            // Only actively request headers from a single peer, unless we're close to today.
-            if ((nSyncStarted == 0 && sync_blocks_and_headers_from_peer) || m_chainman.m_best_header->Time() > NodeClock::now() - 24h) {
+            // Only actively request headers from a single peer, unless we're close to today
+            // or a much lower-latency peer connects while the active sync peer has high RTT.
+            bool faster_headers_peer{false};
+            if (nSyncStarted > 0 && nSyncStarted < MAX_CONCURRENT_INITIAL_HEADERS_SYNC &&
+                sync_blocks_and_headers_from_peer && state.m_min_ping != std::chrono::microseconds::max()) {
+                auto fastest_sync_ping{std::chrono::microseconds::max()};
+                for (const auto& [_, other] : m_node_states) {
+                    if (other.fSyncStarted && other.m_min_ping < fastest_sync_ping) {
+                        fastest_sync_ping = other.m_min_ping;
+                    }
+                }
+                if (fastest_sync_ping != std::chrono::microseconds::max() &&
+                    fastest_sync_ping > INITIAL_HEADERS_SYNC_SLOW_PING &&
+                    state.m_min_ping * 2 < fastest_sync_ping) {
+                    faster_headers_peer = true;
+                }
+            }
+            if (((nSyncStarted == 0 || faster_headers_peer) && sync_blocks_and_headers_from_peer) || m_chainman.m_best_header->Time() > NodeClock::now() - 24h) {
                 const CBlockIndex* pindexStart = m_chainman.m_best_header;
                 /* If possible, start at the block preceding the currently
                    best known header.  This ensures that we always get a

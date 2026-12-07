@@ -17,6 +17,7 @@ from test_framework.messages import (
     MSG_TYPE_MASK,
     msg_block,
     msg_headers,
+    msg_pong,
 )
 from test_framework.p2p import (
     P2PInterface,
@@ -55,16 +56,72 @@ class ControlledPeer(P2PInterface):
         return h
 
 
+class DelayedPongPeer(P2PInterface):
+    def __init__(self, delay_pong=False):
+        super().__init__()
+        self.delay_pong = delay_pong
+        self.pending_ping_nonces = []
+        self.getheaders_count = 0
+
+    def on_ping(self, message):
+        if self.delay_pong:
+            self.pending_ping_nonces.append(message.nonce)
+        else:
+            super().on_ping(message)
+
+    def on_getheaders(self, message):
+        self.getheaders_count += 1
+
+    def flush_pongs(self):
+        with p2p_lock:
+            nonces = list(self.pending_ping_nonces)
+            self.pending_ping_nonces.clear()
+        for nonce in nonces:
+            self.send_without_ping(msg_pong(nonce))
+
+
 class IBDFrontierTest(BitcoinTestFramework):
     def set_test_params(self):
         self.setup_clean_chain = True
         self.num_nodes = 1
 
     def run_test(self):
+        self.test_latency_aware_headers_sync()
         self.test_frontier_assignment()
         self.test_frontier_hedging()
         self.test_hedge_disconnect_cleanup()
         self.test_slow_peer_pause()
+
+    def test_latency_aware_headers_sync(self):
+        self.log.info("Test latency-aware initial headers sync starts on a much lower-RTT peer")
+        node = self.nodes[0]
+        self.mocktime = int(time.time())
+        node.setmocktime(self.mocktime)
+
+        # First outbound peer starts initial headers sync and measures 1s ping (> 60ms).
+        slow_sync = node.add_outbound_p2p_connection(DelayedPongPeer(delay_pong=True), p2p_idx=0, connection_type="outbound-full-relay")
+        self.wait_until(lambda: slow_sync.getheaders_count >= 1)
+        self.wait_until(lambda: len(slow_sync.pending_ping_nonces) >= 1)
+        self.mocktime += 1
+        node.setmocktime(self.mocktime)
+        slow_sync.flush_pongs()
+        slow_sync.sync_with_ping()
+
+        # A second peer with similar 1s latency must NOT duplicate initial headers sync.
+        also_slow = node.add_outbound_p2p_connection(DelayedPongPeer(delay_pong=True), p2p_idx=1, connection_type="outbound-full-relay")
+        self.wait_until(lambda: len(also_slow.pending_ping_nonces) >= 1)
+        self.mocktime += 1
+        node.setmocktime(self.mocktime)
+        also_slow.flush_pongs()
+        also_slow.sync_with_ping()
+        assert_equal(also_slow.getheaders_count, 0)
+
+        # A much lower-RTT peer (0s on frozen mocktime < 1s/2) DOES start initial headers sync.
+        fast_sync = node.add_outbound_p2p_connection(DelayedPongPeer(delay_pong=False), p2p_idx=2, connection_type="outbound-full-relay")
+        fast_sync.sync_with_ping()
+        self.wait_until(lambda: fast_sync.getheaders_count >= 1)
+        node.disconnect_p2ps()
+        self.restart_node(0)
 
     def test_frontier_assignment(self):
         node = self.nodes[0]
