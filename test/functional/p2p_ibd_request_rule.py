@@ -19,6 +19,7 @@ from test_framework.blocktools import (
 )
 from test_framework.messages import (
     CBlockHeader,
+    CTxOut,
     MSG_BLOCK,
     MSG_TYPE_MASK,
     msg_block,
@@ -28,10 +29,15 @@ from test_framework.p2p import (
     P2PInterface,
     p2p_lock,
 )
+from test_framework.script import (
+    CScript,
+    OP_RETURN,
+)
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal
 
 MAX_IBD_BLOCKS_IN_TRANSIT_PER_PEER = 128
+MAX_IBD_BYTES_IN_TRANSIT_PER_PEER = 64 * 1024 * 1024
 NUM_BLOCKS = 700
 
 
@@ -128,6 +134,53 @@ class IBDRequestRuleTest(BitcoinTestFramework):
         self.log.info(f"Blocks asked for at a time after each delivery: {counts}")
         assert counts[0] < MAX_IBD_BLOCKS_IN_TRANSIT_PER_PEER, counts
         assert node.getblockchaininfo()["initialblockdownload"]
+
+        self.test_byte_budget()
+
+    def test_byte_budget(self):
+        self.log.info("Test that large IBD blocks are capped by the 64 MiB per-peer byte budget below 128 blocks")
+        self.restart_node(0)
+        node = self.nodes[0]
+        self.mocktime = int(time.time())
+        node.setmocktime(self.mocktime)
+
+        initial_height = node.getblockcount()
+        prev_hash = int(node.getbestblockhash(), 16)
+        block_time = node.getblock(node.getbestblockhash())["time"] + 1
+        pad_bytes = b"\x00" * 980_000
+        blocks = {}
+        headers = []
+        sample_size = 0
+        for offset in range(1, 90):
+            height = initial_height + offset
+            cb = create_coinbase(height)
+            cb.vout.append(CTxOut(0, CScript([OP_RETURN, pad_bytes])))
+            block = create_block(prev_hash, cb, ntime=block_time + offset)
+            block.solve()
+            if sample_size == 0:
+                sample_size = len(block.serialize())
+            blocks[block.hash_int] = block
+            headers.append(CBlockHeader(block))
+            prev_hash = block.hash_int
+
+        expected_cap = MAX_IBD_BYTES_IN_TRANSIT_PER_PEER // sample_size
+        assert expected_cap < MAX_IBD_BLOCKS_IN_TRANSIT_PER_PEER, expected_cap
+
+        peer = node.add_p2p_connection(RequestCounter())
+        peer.send_without_ping(msg_headers(headers))
+        self.wait_until(lambda: len(peer.outstanding()) == 1)
+
+        # Deliver the first large block on a frozen clock so time-based sizing would ask for >128,
+        # forcing the 64 MiB byte budget to bind.
+        first_hash = peer.outstanding()[0]
+        with p2p_lock:
+            peer.delivered += 1
+        peer.send_without_ping(msg_block(blocks[first_hash]))
+        peer.sync_with_ping()
+        peer.sync_with_ping()
+        self.wait_until(lambda: len(peer.outstanding()) == expected_cap)
+        peer.sync_with_ping()
+        assert_equal(len(peer.outstanding()), expected_cap)
 
 
 if __name__ == '__main__':

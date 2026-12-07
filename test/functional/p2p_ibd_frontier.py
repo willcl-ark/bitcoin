@@ -63,6 +63,7 @@ class IBDFrontierTest(BitcoinTestFramework):
     def run_test(self):
         self.test_frontier_assignment()
         self.test_frontier_hedging()
+        self.test_hedge_disconnect_cleanup()
 
     def test_frontier_assignment(self):
         node = self.nodes[0]
@@ -81,25 +82,26 @@ class IBDFrontierTest(BitcoinTestFramework):
             headers.append(CBlockHeader(block))
             prev_hash = block.hash_int
 
-        self.log.info("Connect a fast peer and measure its delivery speed on block 1")
+        self.log.info("Connect a fast peer with 1s delivery so it holds only 3 frontier blocks, leaving 5..65 open")
         fast_peer = node.add_outbound_p2p_connection(ControlledPeer(), p2p_idx=0, connection_type="outbound-full-relay")
         fast_peer.send_and_ping(msg_headers(headers))
         self.wait_until(lambda: len(fast_peer.outstanding()) > 0)
+        self.mocktime += 1
+        node.setmocktime(self.mocktime)
         first_fast = fast_peer.deliver_one(blocks)
-        assert_greater_than(IBD_FRONTIER_WINDOW + 1, height_of[first_fast])
+        assert_equal(height_of[first_fast], 1)
         self.wait_until(lambda: node.getblockcount() == 1)
         fast_peer.sync_with_ping()
+        # With 1s delivery time, BlocksToAskFor() == 1 + 2s/1s == 3 (heights 2..4), leaving 5..65 unrequested.
+        self.wait_until(lambda: len(fast_peer.outstanding()) == 3)
+        fast_peer.sync_with_ping()
+        assert_equal(len(fast_peer.outstanding()), 3)
 
-        self.log.info("Connect a second unmeasured peer and verify it is probed in the tail")
+        self.log.info("Connect a second peer, measure it as slow (4s), and verify it skips unrequested frontier heights 6..65")
         slow_peer = node.add_outbound_p2p_connection(ControlledPeer(), p2p_idx=1, connection_type="outbound-full-relay")
         slow_peer.send_and_ping(msg_headers(headers))
         self.wait_until(lambda: len(slow_peer.outstanding()) > 0)
-        tip = node.getblockcount()
-        probe_hash = slow_peer.outstanding()[0]
-        assert_greater_than(height_of[probe_hash], tip + IBD_FRONTIER_WINDOW)
-
-        self.log.info("Deliver slowly from the second peer and verify it stays in the tail")
-        self.mocktime += 2
+        self.mocktime += 4
         node.setmocktime(self.mocktime)
         slow_peer.deliver_one(blocks)
         slow_peer.sync_with_ping()
@@ -108,10 +110,10 @@ class IBDFrontierTest(BitcoinTestFramework):
         next_slow_hash = slow_peer.outstanding()[0]
         assert_greater_than(height_of[next_slow_hash], tip + IBD_FRONTIER_WINDOW)
 
-        self.log.info("Verify the fast peer received frontier blocks")
+        self.log.info("Verify the fast peer received frontier blocks while slow peer jumped to the tail")
         with p2p_lock:
             fast_heights = [height_of[h] for h in fast_peer.requested]
-        assert any(h <= IBD_FRONTIER_WINDOW for h in fast_heights), fast_heights
+        assert all(h <= IBD_FRONTIER_WINDOW for h in fast_heights), fast_heights
 
     def test_frontier_hedging(self):
         self.log.info("Test proactive hedging of a slow frontier block well before the 1024-block stall window")
@@ -163,6 +165,51 @@ class IBDFrontierTest(BitcoinTestFramework):
         fast_peer.deliver_one(blocks)
         self.wait_until(lambda: node.getblockcount() == initial_height + hedge_blocks_count)
         assert staller.is_connected
+
+    def test_hedge_disconnect_cleanup(self):
+        self.log.info("Test that disconnecting peers with open hedges releases m_hedges_in_flight")
+        self.restart_node(0)
+        node = self.nodes[0]
+        self.mocktime = int(time.time())
+        node.setmocktime(self.mocktime)
+
+        num_blocks = 12
+        blocks = {}
+        ordered_hashes = []
+        initial_height = node.getblockcount()
+        prev_hash = int(node.getbestblockhash(), 16)
+        block_time = node.getblock(node.getbestblockhash())["time"] + 1
+        headers = []
+        for offset in range(1, num_blocks + 1):
+            height = initial_height + offset
+            block = create_block(prev_hash, create_coinbase(height), ntime=block_time + offset)
+            block.solve()
+            blocks[block.hash_int] = block
+            ordered_hashes.append(block.hash_int)
+            headers.append(CBlockHeader(block))
+            prev_hash = block.hash_int
+
+        staller = node.add_outbound_p2p_connection(ControlledPeer(), p2p_idx=0, connection_type="outbound-full-relay")
+        staller.send_and_ping(msg_headers(headers))
+        self.wait_until(lambda: ordered_hashes[0] in staller.outstanding())
+
+        # More than MAX_CONCURRENT_HEDGES (4) peers hedge in turn and disconnect with the hedge open.
+        for i in range(6):
+            hedger = node.add_outbound_p2p_connection(ControlledPeer(), p2p_idx=i + 1, connection_type="outbound-full-relay")
+            hedger.send_and_ping(msg_headers(headers))
+            self.wait_until(lambda: len(hedger.outstanding()) > 0)
+            # Deliver one non-stalled block immediately so hedger is measured fast.
+            hedger.deliver_one(blocks)
+            hedger.sync_with_ping()
+            self.mocktime += 2
+            node.setmocktime(self.mocktime)
+            hedger.sync_with_ping()
+            self.wait_until(lambda: ordered_hashes[0] in hedger.outstanding())
+            hedger.peer_disconnect()
+            hedger.wait_for_disconnect()
+            self.wait_until(lambda: len(node.getpeerinfo()) == 1)
+
+        node.disconnect_p2ps()
 
 
 if __name__ == '__main__':
