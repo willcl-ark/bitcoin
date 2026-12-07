@@ -158,8 +158,10 @@ static constexpr auto IBD_SLOW_PAUSE_MIN_TIME{1s};
 static constexpr int IBD_SLOW_PAUSE_FACTOR{8};
 /** Minimum number of sufficiently faster active IBD peers required before pausing a slow peer. */
 static constexpr int IBD_SLOW_PAUSE_MIN_FAST_PEERS{4};
-/** Duration to pause new IBD block requests to an extreme slow peer before re-probing it. */
+/** Initial duration to pause new IBD block requests to an extreme slow peer before re-probing it. */
 static constexpr auto IBD_SLOW_PEER_COOLDOWN{60s};
+/** Maximum backed-off duration to pause new IBD block requests to a persistently slow peer. */
+static constexpr auto IBD_SLOW_PEER_COOLDOWN_MAX{5min};
 /** Number of heights ahead of the active tip eligible for proactive duplicate hedging when
  *  a single peer is holding a block on the wire. */
 static constexpr int IBD_HEDGE_WINDOW{16};
@@ -548,6 +550,8 @@ struct CNodeState {
     std::chrono::microseconds m_block_download_paused_until{0us};
     //! Time before which IBD block requests are paused for a slow peer before re-probing.
     std::chrono::microseconds m_ibd_slow_pause_until{0us};
+    //! Next pause duration if this peer remains slow after re-probing (doubles up to IBD_SLOW_PEER_COOLDOWN_MAX).
+    std::chrono::seconds m_ibd_slow_pause_duration{IBD_SLOW_PEER_COOLDOWN};
     //! Whether we consider this a preferred download peer.
     bool fPreferredDownload{false};
     /** Whether this peer wants invs or cmpctblocks (when possible) for block announcements. */
@@ -4266,13 +4270,19 @@ bool PeerManagerImpl::HandOffBlock(Peer& peer, const CNode& pfrom, DataStream& r
         state.m_block_delivery_bytes = state.m_block_delivery_bytes == 0 ? block_bytes : (3 * state.m_block_delivery_bytes + block_bytes) / 4;
         state.m_block_delivery_since = now;
         state.m_block_delivery_from_request = false;
-        if (m_chainman.IsInitialBlockDownload() &&
-            state.m_ibd_slow_pause_until <= now &&
-            ShouldPauseSlowIBDPeer(peer.m_id, state, now)) {
-            state.m_ibd_slow_pause_until = now + IBD_SLOW_PEER_COOLDOWN;
-            LogDebug(BCLog::NET, "Pausing IBD block requests from slow peer=%d for %ds (delivery=%dms)\n",
-                peer.m_id, count_seconds(IBD_SLOW_PEER_COOLDOWN),
-                std::chrono::duration_cast<std::chrono::milliseconds>(state.m_block_delivery_time).count());
+        if (m_chainman.IsInitialBlockDownload() && state.m_ibd_slow_pause_until <= now) {
+            if (ShouldPauseSlowIBDPeer(peer.m_id, state, now)) {
+                const auto pause_duration{state.m_ibd_slow_pause_duration};
+                state.m_ibd_slow_pause_until = now + pause_duration;
+                state.m_ibd_slow_pause_duration = std::min(
+                    pause_duration * 2,
+                    std::chrono::duration_cast<std::chrono::seconds>(IBD_SLOW_PEER_COOLDOWN_MAX));
+                LogDebug(BCLog::NET, "Pausing IBD block requests from slow peer=%d for %ds (delivery=%dms)\n",
+                    peer.m_id, count_seconds(pause_duration),
+                    std::chrono::duration_cast<std::chrono::milliseconds>(state.m_block_delivery_time).count());
+            } else {
+                state.m_ibd_slow_pause_duration = IBD_SLOW_PEER_COOLDOWN;
+            }
         }
         if (limit < 1) return false;
         // The request stays until the block is stored; its place among the peer's requests is free from here on.

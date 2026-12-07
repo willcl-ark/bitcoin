@@ -310,7 +310,25 @@ class IBDFrontierTest(BitcoinTestFramework):
         assert slow_peer.is_connected
         assert_equal(len(slow_peer.outstanding()), 0)
 
-        # After the 60s cooldown, the slow peer is probed with 1 block and rejoins once fast.
+        # After the initial 60s cooldown, a second slow probe backs off to 120s.
+        self.mocktime += 61
+        node.setmocktime(self.mocktime)
+        slow_peer.sync_with_ping()
+        self.wait_until(lambda: len(slow_peer.outstanding()) == 1)
+        with node.assert_debug_log(expected_msgs=["for 120s"]):
+            self.mocktime += 2
+            node.setmocktime(self.mocktime)
+            slow_peer.deliver_one(blocks)
+            slow_peer.sync_with_ping()
+        assert slow_peer.is_connected
+        assert_equal(len(slow_peer.outstanding()), 0)
+
+        # Still paused after 61s of the 120s backoff, then probed and rejoins once fast after 122s.
+        self.mocktime += 61
+        node.setmocktime(self.mocktime)
+        slow_peer.sync_with_ping()
+        assert_equal(len(slow_peer.outstanding()), 0)
+
         self.mocktime += 61
         node.setmocktime(self.mocktime)
         slow_peer.sync_with_ping()
