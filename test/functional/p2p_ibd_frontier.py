@@ -2,7 +2,7 @@
 # Copyright (c) 2026-present The Bitcoin Core developers
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
-"""Test frontier-aware IBD block assignment across fast and slow peers."""
+"""Test frontier-aware IBD block assignment and proactive frontier hedging."""
 
 import time
 
@@ -24,6 +24,7 @@ from test_framework.p2p import (
 )
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import (
+    assert_equal,
     assert_greater_than,
 )
 
@@ -60,6 +61,10 @@ class IBDFrontierTest(BitcoinTestFramework):
         self.num_nodes = 1
 
     def run_test(self):
+        self.test_frontier_assignment()
+        self.test_frontier_hedging()
+
+    def test_frontier_assignment(self):
         node = self.nodes[0]
         self.mocktime = int(time.time())
         node.setmocktime(self.mocktime)
@@ -107,6 +112,57 @@ class IBDFrontierTest(BitcoinTestFramework):
         with p2p_lock:
             fast_heights = [height_of[h] for h in fast_peer.requested]
         assert any(h <= IBD_FRONTIER_WINDOW for h in fast_heights), fast_heights
+
+    def test_frontier_hedging(self):
+        self.log.info("Test proactive hedging of a slow frontier block well before the 1024-block stall window")
+        self.restart_node(0)
+        node = self.nodes[0]
+        self.mocktime = int(time.time())
+        node.setmocktime(self.mocktime)
+
+        hedge_blocks_count = 10
+        blocks = {}
+        ordered_hashes = []
+        initial_height = node.getblockcount()
+        prev_hash = int(node.getbestblockhash(), 16)
+        block_time = node.getblock(node.getbestblockhash())["time"] + 1
+        headers = []
+        for offset in range(1, hedge_blocks_count + 1):
+            height = initial_height + offset
+            block = create_block(prev_hash, create_coinbase(height), ntime=block_time + offset)
+            block.solve()
+            blocks[block.hash_int] = block
+            ordered_hashes.append(block.hash_int)
+            headers.append(CBlockHeader(block))
+            prev_hash = block.hash_int
+
+        # First peer claims the next frontier block and never delivers it.
+        staller = node.add_outbound_p2p_connection(ControlledPeer(), p2p_idx=0, connection_type="outbound-full-relay")
+        staller.send_and_ping(msg_headers(headers))
+        self.wait_until(lambda: ordered_hashes[0] in staller.outstanding())
+
+        # Second peer delivers the remaining blocks immediately so it is measured fast and idle.
+        fast_peer = node.add_outbound_p2p_connection(ControlledPeer(), p2p_idx=1, connection_type="outbound-full-relay")
+        fast_peer.send_and_ping(msg_headers(headers))
+        self.wait_until(lambda: len(fast_peer.outstanding()) > 0)
+        while fast_peer.outstanding():
+            fast_peer.deliver_one(blocks)
+            fast_peer.sync_with_ping()
+
+        # The first block is still withheld by staller, so tip has not advanced yet.
+        assert_equal(node.getblockcount(), initial_height)
+        assert ordered_hashes[0] not in fast_peer.requested
+
+        # After IBD_HEDGE_MIN_DELAY (1s), fast_peer hedges the frontier block.
+        with node.assert_debug_log(expected_msgs=["Hedging frontier block"]):
+            self.mocktime += 2
+            node.setmocktime(self.mocktime)
+            fast_peer.sync_with_ping()
+            self.wait_until(lambda: ordered_hashes[0] in fast_peer.outstanding())
+
+        fast_peer.deliver_one(blocks)
+        self.wait_until(lambda: node.getblockcount() == initial_height + hedge_blocks_count)
+        assert staller.is_connected
 
 
 if __name__ == '__main__':
