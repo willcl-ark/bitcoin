@@ -303,6 +303,77 @@ BOOST_FIXTURE_TEST_CASE(block_relay_only_eviction, OutboundTest)
     connman->ClearTestNodes();
 }
 
+BOOST_FIXTURE_TEST_CASE(ibd_extra_block_relay_peers, OutboundTest)
+{
+    NodeId id{0};
+    FakeNodeClock clock{};
+    auto connman = std::make_unique<ConnmanTestMsg>(0x1337, 0x1337, *m_node.addrman, *m_node.netgroupman, Params());
+    auto peerLogic = PeerManager::make(*connman, *m_node.addrman, nullptr, *m_node.chainman, *m_node.mempool, *m_node.warnings, {});
+
+    constexpr int ibd_block_relay_target{MAX_BLOCK_RELAY_ONLY_CONNECTIONS + MAX_IBD_EXTRA_BLOCK_RELAY_CONNECTIONS};
+    constexpr auto MINIMUM_CONNECT_TIME{30s};
+    CConnman::Options options;
+    options.m_max_automatic_connections = DEFAULT_MAX_PEER_CONNECTIONS;
+
+    connman->Init(options);
+    connman->SetIBDExtraBlockRelayPeers(true);
+    std::vector<CNode*> vNodes;
+
+    // During IBD, up to ibd_block_relay_target block-relay-only peers are allowed and not evicted.
+    for (int i = 0; i < ibd_block_relay_target; ++i) {
+        AddRandomOutboundPeer(id, vNodes, *peerLogic, *connman, ConnectionType::BLOCK_RELAY);
+    }
+    BOOST_CHECK_EQUAL(connman->GetExtraBlockRelayCount(), 0);
+    clock += MINIMUM_CONNECT_TIME;
+    peerLogic->CheckForStaleTipAndEvictPeers();
+    for (const CNode* node : vNodes) {
+        BOOST_CHECK(!node->fDisconnect);
+    }
+
+    // One peer above the IBD target is marked as extra and evicted after MINIMUM_CONNECT_TIME.
+    AddRandomOutboundPeer(id, vNodes, *peerLogic, *connman, ConnectionType::BLOCK_RELAY);
+    BOOST_CHECK_EQUAL(connman->GetExtraBlockRelayCount(), 1);
+    clock += MINIMUM_CONNECT_TIME;
+    peerLogic->CheckForStaleTipAndEvictPeers();
+    BOOST_CHECK(vNodes.back()->fDisconnect);
+    BOOST_CHECK_EQUAL(connman->GetExtraBlockRelayCount(), 0);
+
+    // Leaving IBD drops the target back to MAX_BLOCK_RELAY_ONLY_CONNECTIONS and drains extras.
+    connman->SetIBDExtraBlockRelayPeers(false);
+    BOOST_CHECK_EQUAL(connman->GetExtraBlockRelayCount(), MAX_IBD_EXTRA_BLOCK_RELAY_CONNECTIONS);
+    for (int i = 0; i < MAX_IBD_EXTRA_BLOCK_RELAY_CONNECTIONS; ++i) {
+        peerLogic->CheckForStaleTipAndEvictPeers();
+    }
+    BOOST_CHECK_EQUAL(connman->GetExtraBlockRelayCount(), 0);
+
+    for (const CNode* node : vNodes) {
+        peerLogic->FinalizeNode(*node);
+    }
+    connman->ClearTestNodes();
+    vNodes.clear();
+
+    // Respect -maxconnections headroom and -connect (m_use_addrman_outgoing=false).
+    options.m_max_automatic_connections = MAX_OUTBOUND_FULL_RELAY_CONNECTIONS + MAX_BLOCK_RELAY_ONLY_CONNECTIONS + MAX_FEELER_CONNECTIONS + 2;
+    connman->Init(options);
+    connman->SetIBDExtraBlockRelayPeers(true);
+    for (int i = 0; i < MAX_BLOCK_RELAY_ONLY_CONNECTIONS + 2; ++i) {
+        AddRandomOutboundPeer(id, vNodes, *peerLogic, *connman, ConnectionType::BLOCK_RELAY);
+    }
+    BOOST_CHECK_EQUAL(connman->GetExtraBlockRelayCount(), 0);
+    AddRandomOutboundPeer(id, vNodes, *peerLogic, *connman, ConnectionType::BLOCK_RELAY);
+    BOOST_CHECK_EQUAL(connman->GetExtraBlockRelayCount(), 1);
+
+    options.m_use_addrman_outgoing = false;
+    connman->Init(options);
+    connman->SetIBDExtraBlockRelayPeers(true);
+    BOOST_CHECK_EQUAL(connman->GetExtraBlockRelayCount(), 3);
+
+    for (const CNode* node : vNodes) {
+        peerLogic->FinalizeNode(*node);
+    }
+    connman->ClearTestNodes();
+}
+
 BOOST_AUTO_TEST_CASE(peer_discouragement)
 {
     LOCK(NetEventsInterface::g_msgproc_mutex);

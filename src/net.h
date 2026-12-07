@@ -77,6 +77,8 @@ inline constexpr int MAX_OUTBOUND_FULL_RELAY_CONNECTIONS = 8;
 inline constexpr int MAX_ADDNODE_CONNECTIONS = 8;
 /** Maximum number of block-relay-only outgoing connections */
 inline constexpr int MAX_BLOCK_RELAY_ONLY_CONNECTIONS = 2;
+/** Additional temporary block-relay-only outgoing connections during IBD */
+inline constexpr int MAX_IBD_EXTRA_BLOCK_RELAY_CONNECTIONS = 8;
 /** Maximum number of feeler connections */
 inline constexpr int MAX_FEELER_CONNECTIONS = 1;
 /** Maximum number of private broadcast connections */
@@ -1131,6 +1133,8 @@ public:
         m_max_outbound_full_relay = std::min(MAX_OUTBOUND_FULL_RELAY_CONNECTIONS, m_max_automatic_connections);
         m_max_outbound_block_relay = std::min(MAX_BLOCK_RELAY_ONLY_CONNECTIONS, m_max_automatic_connections - m_max_outbound_full_relay);
         m_max_automatic_outbound = m_max_outbound_full_relay + m_max_outbound_block_relay + m_max_feeler;
+        m_max_ibd_extra_block_relay = std::min(MAX_IBD_EXTRA_BLOCK_RELAY_CONNECTIONS, std::max(0, m_max_automatic_connections - m_max_automatic_outbound));
+        m_sem_outbound_max = std::min(m_max_automatic_outbound + m_max_ibd_extra_block_relay, m_max_automatic_connections);
         m_max_inbound = std::max(0, m_max_automatic_connections - m_max_automatic_outbound);
         m_max_inbound_full_relay = std::max(0, static_cast<int>(connOptions.m_full_relay_inbound_percent / 100.0 * m_max_inbound));
         m_use_addrman_outgoing = connOptions.m_use_addrman_outgoing;
@@ -1333,6 +1337,7 @@ public:
     bool GetTryNewOutboundPeer() const;
 
     void StartExtraBlockRelayPeers();
+    void SetIBDExtraBlockRelayPeers(bool flag);
 
     // Count the number of full-relay peer we have.
     int GetFullOutboundConnCount() const EXCLUSIVE_LOCKS_REQUIRED(!m_nodes_mutex);
@@ -1734,12 +1739,19 @@ private:
     // How many block-relay only outbound peers we want
     // We do not relay tx or addr messages with these peers
     int m_max_outbound_block_relay;
+    int m_max_ibd_extra_block_relay{0};
 
     int m_max_addnode{MAX_ADDNODE_CONNECTIONS};
     int m_max_feeler{MAX_FEELER_CONNECTIONS};
     int m_max_automatic_outbound;
+    int m_sem_outbound_max{0};
     int m_max_inbound;
     int m_max_inbound_full_relay;
+
+    int TargetOutboundBlockRelay() const
+    {
+        return m_max_outbound_block_relay + (m_ibd_extra_block_relay_peers && m_use_addrman_outgoing ? m_max_ibd_extra_block_relay : 0);
+    }
 
     bool m_use_addrman_outgoing;
     CClientUIInterface* m_client_interface;
@@ -1797,6 +1809,9 @@ private:
      *  as these connections are intended to be short-lived and low-bandwidth.
      */
     std::atomic_bool m_start_extra_block_relay_peers{false};
+
+    /** flag for maintaining extra block-relay-only outbound peers during IBD. */
+    std::atomic_bool m_ibd_extra_block_relay_peers{false};
 
     /**
      * A vector of -bind=<address>:<port>=onion arguments each of which is
