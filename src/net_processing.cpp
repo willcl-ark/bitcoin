@@ -136,9 +136,13 @@ static const unsigned int MAX_LOCATOR_SZ = 101;
 static const unsigned int MAX_INV_SZ = 50000;
 /** Limit to avoid sending big packets. Not used in processing incoming GETDATA for compatibility */
 static const unsigned int MAX_GETDATA_SZ = 1000;
-/** The most blocks requested at any given time from a single peer. In initial block download a peer is
- *  asked for one more than it delivers in BLOCK_DOWNLOAD_QUEUE_TIME, up to this (CNodeState::BlocksToAskFor()). */
+/** The most blocks requested at any given time from a single peer outside IBD. */
 static const int MAX_BLOCKS_IN_TRANSIT_PER_PEER = 16;
+/** Maximum bytes to keep in flight from a single peer during initial block download. */
+static constexpr size_t MAX_IBD_BYTES_IN_TRANSIT_PER_PEER{64 * 1024 * 1024};
+/** Maximum blocks to keep in flight from a single peer during initial block download,
+ *  even when blocks are small, so one peer cannot monopolize the download window. */
+static constexpr int MAX_IBD_BLOCKS_IN_TRANSIT_PER_PEER{128};
 /** In initial block download a peer has at most one block outstanding beyond those it delivers in this time,
  *  going by the blocks it sent so far: the blocks asked of a peer are the lowest not yet asked for, and every
  *  block downloaded above them waits for them. */
@@ -491,17 +495,26 @@ struct CNodeState {
     std::chrono::microseconds m_downloading_since{0us};
     //! How long the peer took for a block of late, smoothed, or 0 before its first block.
     std::chrono::microseconds m_block_delivery_time{0us};
+    //! Serialized size of a block delivered by this peer of late, smoothed, or 0 before its first block.
+    size_t m_block_delivery_bytes{0};
     //! When the block the peer is sending started: the arrival of the block before it, or its request if the
     //! peer had no block to send then.
     std::chrono::microseconds m_block_delivery_since{0us};
     //! The block started at its request: its time includes the request's round trip, which a block sent behind
     //! another does not wait for.
     bool m_block_delivery_from_request{false};
-    //! The blocks to have outstanding with the peer at a time in initial block download.
+    //! The blocks to have outstanding with the peer at a time in initial block download:
+    //! one more than it delivers in BLOCK_DOWNLOAD_QUEUE_TIME, bounded by both a per-peer byte
+    //! budget and a block-count cap so small early blocks pipeline deeply without one peer
+    //! monopolizing the download window.
     int BlocksToAskFor() const
     {
         if (m_block_delivery_time == 0us) return 1;
-        return static_cast<int>(std::min<int64_t>(MAX_BLOCKS_IN_TRANSIT_PER_PEER, 1 + std::chrono::microseconds{BLOCK_DOWNLOAD_QUEUE_TIME} / m_block_delivery_time));
+        const int64_t by_time{1 + std::chrono::microseconds{BLOCK_DOWNLOAD_QUEUE_TIME} / m_block_delivery_time};
+        const int64_t by_bytes{m_block_delivery_bytes > 0
+            ? std::max<int64_t>(1, static_cast<int64_t>(MAX_IBD_BYTES_IN_TRANSIT_PER_PEER / m_block_delivery_bytes))
+            : MAX_IBD_BLOCKS_IN_TRANSIT_PER_PEER};
+        return static_cast<int>(std::min<int64_t>({by_time, by_bytes, MAX_IBD_BLOCKS_IN_TRANSIT_PER_PEER}));
     }
     //! Time before which block requests should not be sent to this peer.
     std::chrono::microseconds m_block_download_paused_until{0us};
@@ -4058,6 +4071,8 @@ bool PeerManagerImpl::HandOffBlock(Peer& peer, const CNode& pfrom, DataStream& r
             took = std::max<std::chrono::microseconds>(took, 1us);
             state.m_block_delivery_time = state.m_block_delivery_time == 0us ? took : (3 * state.m_block_delivery_time + took) / 4;
         }
+        const size_t block_bytes{recv.size()};
+        state.m_block_delivery_bytes = state.m_block_delivery_bytes == 0 ? block_bytes : (3 * state.m_block_delivery_bytes + block_bytes) / 4;
         state.m_block_delivery_since = now;
         state.m_block_delivery_from_request = false;
         if (limit < 1) return false;

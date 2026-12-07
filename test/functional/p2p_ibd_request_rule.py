@@ -6,8 +6,8 @@
 Test how many blocks a peer is asked for at a time during initial block download.
 
 A peer is asked for one block until its first block arrived, then for one more than it delivers in two
-seconds, going by a smoothed time between its blocks, and never for more than sixteen. The clock is mocked, so
-a delivery takes exactly the time the test lets pass.
+seconds, going by a smoothed time between its blocks, bounded by the IBD per-peer byte budget and block
+cap. The clock is mocked, so a delivery takes exactly the time the test lets pass.
 """
 
 import time
@@ -31,8 +31,8 @@ from test_framework.p2p import (
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal
 
-MAX_BLOCKS_IN_TRANSIT_PER_PEER = 16
-NUM_BLOCKS = 200
+MAX_IBD_BLOCKS_IN_TRANSIT_PER_PEER = 128
+NUM_BLOCKS = 700
 
 
 class RequestCounter(P2PInterface):
@@ -108,15 +108,16 @@ class IBDRequestRuleTest(BitcoinTestFramework):
             assert_equal(deliver_and_count(4), 1)
         assert node.getblockchaininfo()["initialblockdownload"]
 
-        self.log.info("Once the peer delivers at once, it is asked for more, up to sixteen")
+        self.log.info("Once the peer delivers at once, it is asked for more, up to the IBD block cap")
         counts = []
-        while not counts or counts[-1] < MAX_BLOCKS_IN_TRANSIT_PER_PEER:
+        while not counts or counts[-1] < MAX_IBD_BLOCKS_IN_TRANSIT_PER_PEER:
             counts.append(deliver_and_count(0))
             assert len(counts) < 20, f"the peer is still asked for {counts[-1]} blocks at a time: {counts}"
         self.log.info(f"Blocks asked for at a time after each delivery: {counts}")
         # The smoothed delivery time comes down from four seconds, so the count stays at one for a few deliveries,
         # and only grows from there.
         assert_equal(counts[0], 1)
+        assert_equal(counts[-1], MAX_IBD_BLOCKS_IN_TRANSIT_PER_PEER)
         assert all(a <= b for a, b in zip(counts, counts[1:])), counts
 
         self.log.info("A peer that slows down again is asked for fewer")
@@ -125,7 +126,7 @@ class IBDRequestRuleTest(BitcoinTestFramework):
             counts.append(deliver_and_count(4))
             assert len(counts) < 10, f"the peer is still asked for {counts[-1]} blocks at a time: {counts}"
         self.log.info(f"Blocks asked for at a time after each delivery: {counts}")
-        assert counts[0] < MAX_BLOCKS_IN_TRANSIT_PER_PEER, counts
+        assert counts[0] < MAX_IBD_BLOCKS_IN_TRANSIT_PER_PEER, counts
         assert node.getblockchaininfo()["initialblockdownload"]
 
 
