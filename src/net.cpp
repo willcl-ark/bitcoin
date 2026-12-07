@@ -2751,6 +2751,8 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
     bool add_addr_fetch{addrman.get().Size() == 0 && !seed_nodes.empty()};
     bool ibd_try_block_relay{false};
     constexpr std::chrono::seconds ADD_NEXT_SEEDNODE = 10s;
+    static constexpr int MAX_IBD_CONCURRENT_DIALS{6};
+    static constexpr size_t IBD_PARALLEL_DIAL_MIN_ADDRMAN{2500};
 
     if (!add_fixed_seeds) {
         LogInfo("Fixed seeds are disabled\n");
@@ -2907,7 +2909,7 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
             // full-relay peers are established so full-relay rejections or slow handshakes
             // do not delay opening the temporary IBD block-relay peers.
             if (target_block_relay > m_max_outbound_block_relay &&
-                nOutboundFullRelay >= std::min(2, m_max_outbound_full_relay) &&
+                nOutboundFullRelay >= std::min(3, m_max_outbound_full_relay) &&
                 nOutboundBlockRelay < target_block_relay) {
                 ibd_try_block_relay = !ibd_try_block_relay;
                 if (ibd_try_block_relay) {
@@ -2965,117 +2967,134 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
         addrman.get().ResolveCollisions();
 
         const auto current_time{NodeClock::now()};
-        int nTries = 0;
         const auto reachable_nets{g_reachable_nets.All()};
+        // Record addrman failure attempts when node has at least 2 persistent outbound connections to peers with
+        // different netgroups in ipv4/ipv6 networks + all peers in Tor/I2P/CJDNS networks.
+        // Don't record addrman failure attempts when node is offline. This can be identified since all local
+        // network connections (if any) belong in the same netgroup, and the size of `outbound_ipv46_peer_netgroups` would only be 1.
+        const bool count_failures{((int)outbound_ipv46_peer_netgroups.size() + outbound_privacy_network_peers) >= std::min(m_max_automatic_connections - 1, 2)};
+        std::set<CService> batch_addrs;
 
-        while (!m_interrupt_net->interrupted()) {
-            if (anchor) {
-                std::optional<CAddress> anchor_addr;
-                {
-                    LOCK(m_anchors_mutex);
-                    if (!m_anchors.empty()) {
-                        anchor_addr = m_anchors.back();
-                        m_anchors.pop_back();
+        auto select_addr = [&](bool use_anchor, bool is_feeler, ConnectionType target_type) -> CAddress {
+            int nTries = 0;
+            while (!m_interrupt_net->interrupted()) {
+                if (use_anchor) {
+                    std::optional<CAddress> anchor_addr;
+                    {
+                        LOCK(m_anchors_mutex);
+                        if (!m_anchors.empty()) {
+                            anchor_addr = m_anchors.back();
+                            m_anchors.pop_back();
+                        }
+                    }
+                    if (anchor_addr) {
+                        if (!anchor_addr->IsValid() || IsLocal(*anchor_addr) || !g_reachable_nets.Contains(*anchor_addr) ||
+                            !m_msgproc->HasAllDesirableServiceFlags(anchor_addr->nServices) ||
+                            outbound_ipv46_peer_netgroups.contains(m_netgroupman.GetGroup(*anchor_addr))) continue;
+                        LogDebug(BCLog::NET, "Trying to make an anchor connection to %s\n", anchor_addr->ToStringAddrPort());
+                        return *anchor_addr;
                     }
                 }
-                if (anchor_addr) {
-                    if (!anchor_addr->IsValid() || IsLocal(*anchor_addr) || !g_reachable_nets.Contains(*anchor_addr) ||
-                        !m_msgproc->HasAllDesirableServiceFlags(anchor_addr->nServices) ||
-                        outbound_ipv46_peer_netgroups.contains(m_netgroupman.GetGroup(*anchor_addr))) continue;
-                    addrConnect = *anchor_addr;
-                    LogDebug(BCLog::NET, "Trying to make an anchor connection to %s\n", addrConnect.ToStringAddrPort());
+
+                // If we didn't find an appropriate destination after trying 100 addresses fetched from addrman,
+                // stop this loop, and let the outer loop run again (which sleeps, adds seed nodes, recalculates
+                // already-connected network ranges, ...) before trying new addrman addresses.
+                nTries++;
+                if (nTries > 100) break;
+
+                CAddress addr;
+                NodeSeconds addr_last_try{0s};
+
+                if (is_feeler) {
+                    // First, try to get a tried table collision address. This returns
+                    // an empty (invalid) address if there are no collisions to try.
+                    std::tie(addr, addr_last_try) = addrman.get().SelectTriedCollision();
+
+                    if (!addr.IsValid()) {
+                        // No tried table collisions. Select a new table address
+                        // for our feeler.
+                        std::tie(addr, addr_last_try) = addrman.get().Select(true, reachable_nets);
+                    } else if (AlreadyConnectedToAddress(addr)) {
+                        // If test-before-evict logic would have us connect to a
+                        // peer that we're already connected to, just mark that
+                        // address as Good(). We won't be able to initiate the
+                        // connection anyway, so this avoids inadvertently evicting
+                        // a currently-connected peer.
+                        addrman.get().Good(addr);
+                        // Select a new table address for our feeler instead.
+                        std::tie(addr, addr_last_try) = addrman.get().Select(true, reachable_nets);
+                    }
+                } else {
+                    // Not a feeler
+                    // If preferred_net has a value set, pick an extra outbound
+                    // peer from that network. The eviction logic in net_processing
+                    // ensures that a peer from another network will be evicted.
+                    std::tie(addr, addr_last_try) = preferred_net.has_value()
+                        ? addrman.get().Select(false, {*preferred_net})
+                        : addrman.get().Select(false, reachable_nets);
+                }
+
+                // Require outbound IPv4/IPv6 connections, other than feelers, to be to distinct network groups
+                if (!is_feeler && outbound_ipv46_peer_netgroups.contains(m_netgroupman.GetGroup(addr))) {
+                    continue;
+                }
+
+                // if we selected an invalid or local address, restart
+                if (!addr.IsValid() || IsLocal(addr)) {
                     break;
                 }
-            }
 
-            // If we didn't find an appropriate destination after trying 100 addresses fetched from addrman,
-            // stop this loop, and let the outer loop run again (which sleeps, adds seed nodes, recalculates
-            // already-connected network ranges, ...) before trying new addrman addresses.
-            nTries++;
-            if (nTries > 100)
-                break;
-
-            CAddress addr;
-            NodeSeconds addr_last_try{0s};
-
-            if (fFeeler) {
-                // First, try to get a tried table collision address. This returns
-                // an empty (invalid) address if there are no collisions to try.
-                std::tie(addr, addr_last_try) = addrman.get().SelectTriedCollision();
-
-                if (!addr.IsValid()) {
-                    // No tried table collisions. Select a new table address
-                    // for our feeler.
-                    std::tie(addr, addr_last_try) = addrman.get().Select(true, reachable_nets);
-                } else if (AlreadyConnectedToAddress(addr)) {
-                    // If test-before-evict logic would have us connect to a
-                    // peer that we're already connected to, just mark that
-                    // address as Good(). We won't be able to initiate the
-                    // connection anyway, so this avoids inadvertently evicting
-                    // a currently-connected peer.
-                    addrman.get().Good(addr);
-                    // Select a new table address for our feeler instead.
-                    std::tie(addr, addr_last_try) = addrman.get().Select(true, reachable_nets);
+                if (batch_addrs.contains(addr)) {
+                    continue;
                 }
-            } else {
-                // Not a feeler
-                // If preferred_net has a value set, pick an extra outbound
-                // peer from that network. The eviction logic in net_processing
-                // ensures that a peer from another network will be evicted.
-                std::tie(addr, addr_last_try) = preferred_net.has_value()
-                    ? addrman.get().Select(false, {*preferred_net})
-                    : addrman.get().Select(false, reachable_nets);
-            }
 
-            // Require outbound IPv4/IPv6 connections, other than feelers, to be to distinct network groups
-            if (!fFeeler && outbound_ipv46_peer_netgroups.contains(m_netgroupman.GetGroup(addr))) {
-                continue;
-            }
+                if (!g_reachable_nets.Contains(addr)) {
+                    continue;
+                }
 
-            // if we selected an invalid or local address, restart
-            if (!addr.IsValid() || IsLocal(addr)) {
-                break;
-            }
+                // only consider very recently tried nodes after 30 failed attempts
+                if (current_time - addr_last_try < 10min && nTries < 30) {
+                    continue;
+                }
 
-            if (!g_reachable_nets.Contains(addr)) {
-                continue;
-            }
+                // for non-feelers, require all the services we'll want,
+                // for feelers, only require they be a full node (only because most
+                // SPV clients don't have a good address DB available)
+                if (!is_feeler && !m_msgproc->HasAllDesirableServiceFlags(addr.nServices)) {
+                    continue;
+                } else if (is_feeler && !MayHaveUsefulAddressDB(addr.nServices)) {
+                    continue;
+                }
 
-            // only consider very recently tried nodes after 30 failed attempts
-            if (current_time - addr_last_try < 10min && nTries < 30) {
-                continue;
-            }
+                // Do not connect to bad ports, unless 50 invalid addresses have been selected already.
+                if (nTries < 50 && (addr.IsIPv4() || addr.IsIPv6()) && IsBadPort(addr.GetPort())) {
+                    continue;
+                }
 
-            // for non-feelers, require all the services we'll want,
-            // for feelers, only require they be a full node (only because most
-            // SPV clients don't have a good address DB available)
-            if (!fFeeler && !m_msgproc->HasAllDesirableServiceFlags(addr.nServices)) {
-                continue;
-            } else if (fFeeler && !MayHaveUsefulAddressDB(addr.nServices)) {
-                continue;
-            }
+                // Do not make automatic outbound connections to addnode peers, to
+                // not use our limited outbound slots for them and to ensure
+                // addnode connections benefit from their intended protections.
+                if (AddedNodesContain(addr)) {
+                    LogDebug(BCLog::NET, "Not making automatic %s%s connection to %s peer selected for manual (addnode) connection%s\n",
+                                  preferred_net.has_value() ? "network-specific " : "",
+                                  ConnectionTypeAsString(target_type), GetNetworkName(addr.GetNetwork()),
+                                  fLogIPs ? strprintf(": %s", addr.ToStringAddrPort()) : "");
+                    continue;
+                }
 
-            // Do not connect to bad ports, unless 50 invalid addresses have been selected already.
-            if (nTries < 50 && (addr.IsIPv4() || addr.IsIPv6()) && IsBadPort(addr.GetPort())) {
-                continue;
+                return addr;
             }
+            return {};
+        };
 
-            // Do not make automatic outbound connections to addnode peers, to
-            // not use our limited outbound slots for them and to ensure
-            // addnode connections benefit from their intended protections.
-            if (AddedNodesContain(addr)) {
-                LogDebug(BCLog::NET, "Not making automatic %s%s connection to %s peer selected for manual (addnode) connection%s\n",
-                              preferred_net.has_value() ? "network-specific " : "",
-                              ConnectionTypeAsString(conn_type), GetNetworkName(addr.GetNetwork()),
-                              fLogIPs ? strprintf(": %s", addr.ToStringAddrPort()) : "");
-                continue;
-            }
-
-            addrConnect = addr;
-            break;
-        }
+        addrConnect = select_addr(anchor, fFeeler, conn_type);
 
         if (addrConnect.IsValid()) {
+            batch_addrs.insert(addrConnect);
+            if (!addrConnect.IsTor() && !addrConnect.IsI2P() && !addrConnect.IsCJDNS()) {
+                outbound_ipv46_peer_netgroups.insert(m_netgroupman.GetGroup(addrConnect));
+            }
+
             if (fFeeler) {
                 // Add small amount of random noise before connection to avoid synchronization.
                 if (!m_interrupt_net->sleep_for(rng.rand_uniform_duration<CThreadInterrupt::Clock>(FEELER_SLEEP_WINDOW))) {
@@ -3086,11 +3105,55 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
 
             if (preferred_net != std::nullopt) LogDebug(BCLog::NET, "Making network specific connection to %s on %s.\n", addrConnect.ToStringAddrPort(), GetNetworkName(preferred_net.value()));
 
-            // Record addrman failure attempts when node has at least 2 persistent outbound connections to peers with
-            // different netgroups in ipv4/ipv6 networks + all peers in Tor/I2P/CJDNS networks.
-            // Don't record addrman failure attempts when node is offline. This can be identified since all local
-            // network connections (if any) belong in the same netgroup, and the size of `outbound_ipv46_peer_netgroups` would only be 1.
-            const bool count_failures{((int)outbound_ipv46_peer_netgroups.size() + outbound_privacy_network_peers) >= std::min(m_max_automatic_connections - 1, 2)};
+            struct PendingDial {
+                CAddress addr;
+                CountingSemaphoreGrant<> grant;
+            };
+            std::vector<PendingDial> extra_dials;
+            // Only fast-fill the temporary IBD block-relay-only slots, leaving all permanent
+            // full-relay and base block-relay-only connections on the normal serial path.
+            const bool allow_parallel_ibd_dial{
+                fNetworkActive && !anchor && !fFeeler && !preferred_net.has_value() &&
+                conn_type == ConnectionType::BLOCK_RELAY &&
+                target_block_relay > m_max_outbound_block_relay &&
+                nOutboundFullRelay >= std::min(3, m_max_outbound_full_relay) &&
+                nOutboundBlockRelay >= m_max_outbound_block_relay &&
+                addrman.get().Size() >= IBD_PARALLEL_DIAL_MIN_ADDRMAN};
+            if (allow_parallel_ibd_dial) {
+                int rem_temp_block{std::max(0, target_block_relay - nOutboundBlockRelay - 1)};
+                while (static_cast<int>(extra_dials.size()) + 1 < MAX_IBD_CONCURRENT_DIALS &&
+                       rem_temp_block > 0 &&
+                       !m_interrupt_net->interrupted()) {
+                    CountingSemaphoreGrant<> extra_grant(*semOutbound, /*fTry=*/true);
+                    if (!extra_grant) break;
+
+                    const CAddress extra_addr{select_addr(/*use_anchor=*/false, /*is_feeler=*/false, ConnectionType::BLOCK_RELAY)};
+                    if (!extra_addr.IsValid()) break;
+
+                    batch_addrs.insert(extra_addr);
+                    if (!extra_addr.IsTor() && !extra_addr.IsI2P() && !extra_addr.IsCJDNS()) {
+                        outbound_ipv46_peer_netgroups.insert(m_netgroupman.GetGroup(extra_addr));
+                    }
+                    --rem_temp_block;
+                    extra_dials.push_back({extra_addr, std::move(extra_grant)});
+                }
+            }
+
+            std::vector<std::thread> dial_threads;
+            dial_threads.reserve(extra_dials.size());
+            for (PendingDial& dial : extra_dials) {
+                dial_threads.emplace_back(&util::TraceThread, "opencon-ibd", [this, dial_ptr = &dial, count_failures] {
+                    const bool use_v2transport(dial_ptr->addr.nServices & GetLocalServices() & NODE_P2P_V2);
+                    OpenNetworkConnection(/*addrConnect=*/dial_ptr->addr,
+                                          /*fCountFailure=*/count_failures,
+                                          /*grant_outbound=*/std::move(dial_ptr->grant),
+                                          /*pszDest=*/nullptr,
+                                          /*conn_type=*/ConnectionType::BLOCK_RELAY,
+                                          /*use_v2transport=*/use_v2transport,
+                                          /*proxy_override=*/std::nullopt);
+                });
+            }
+
             // Use BIP324 transport when both us and them have NODE_V2_P2P set.
             const bool use_v2transport(addrConnect.nServices & GetLocalServices() & NODE_P2P_V2);
             OpenNetworkConnection(/*addrConnect=*/addrConnect,
@@ -3100,6 +3163,10 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
                                   /*conn_type=*/conn_type,
                                   /*use_v2transport=*/use_v2transport,
                                   /*proxy_override=*/std::nullopt);
+
+            for (auto& thread : dial_threads) {
+                thread.join();
+            }
         }
     }
 }
