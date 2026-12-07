@@ -28,6 +28,11 @@ MAX_SEEDS_PER_ASN = {
 
 MIN_BLOCKS = 910000
 
+# Must match SeedsServiceFlags() in src/protocol.h
+NODE_NETWORK = 1 << 0
+NODE_WITNESS = 1 << 3
+REQUIRED_SERVICE_FLAGS = NODE_NETWORK | NODE_WITNESS
+
 PATTERN_IPV4 = re.compile(r"^(([0-2]?\d{1,2})\.([0-2]?\d{1,2})\.([0-2]?\d{1,2})\.([0-2]?\d{1,2})):(\d{1,5})$")
 PATTERN_IPV6 = re.compile(r"^\[([\da-f:]+)]:(\d{1,5})$", re.IGNORECASE)
 PATTERN_ONION = re.compile(r"^([a-z2-7]{56}\.onion):(\d+)$")
@@ -232,9 +237,9 @@ def main():
     # Enforce minimal number of blocks.
     ips = [ip for ip in ips if ip['blocks'] >= args.minblocks]
     print(f'{ip_stats(ips):s} Enforce minimal number of blocks', file=sys.stderr)
-    # Require service bit 1.
-    ips = [ip for ip in ips if (ip['service'] & 1) == 1]
-    print(f'{ip_stats(ips):s} Require service bit 1', file=sys.stderr)
+    # Require service flags matching SeedsServiceFlags().
+    ips = [ip for ip in ips if (ip['service'] & REQUIRED_SERVICE_FLAGS) == REQUIRED_SERVICE_FLAGS]
+    print(f'{ip_stats(ips):s} Require service flags (NODE_NETWORK | NODE_WITNESS)', file=sys.stderr)
     # Require at least 50% 30-day uptime for clearnet, onion and i2p; 10% for cjdns
     req_uptime = {
         'ipv4': 50,
