@@ -26,6 +26,7 @@
 #include <util/not_null.h>
 #include <util/sock.h>
 #include <util/threadinterrupt.h>
+#include <util/threadpool.h>
 #include <util/time.h>
 
 #include <algorithm>
@@ -1014,7 +1015,7 @@ private:
     std::atomic<int> m_greatest_common_version{INIT_PROTO_VERSION};
 
     const size_t m_recv_flood_size;
-    std::list<CNetMessage> vRecvMsg; // Used only by SocketHandler thread
+    std::list<CNetMessage> vRecvMsg; // Used only by the socket worker servicing this node (at most one at a time)
 
     Mutex m_msg_process_queue_mutex;
     std::list<CNetMessage> m_msg_process_queue GUARDED_BY(m_msg_process_queue_mutex);
@@ -1517,6 +1518,12 @@ private:
         EXCLUSIVE_LOCKS_REQUIRED(!m_total_bytes_sent_mutex, !mutexMsgProc);
 
     /**
+     * Service send and receive IO (including transport decryption/checksums) for one ready peer.
+     */
+    void ServiceNode(CNode& node, bool send_set, bool recv_set, bool error_set)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_total_bytes_sent_mutex, !mutexMsgProc);
+
+    /**
      * Accept incoming connections, one from each read-ready listening socket.
      * @param[in] events_per_sock Sockets that are ready for IO.
      */
@@ -1773,6 +1780,7 @@ private:
 
     std::thread threadDNSAddressSeed;
     std::thread threadSocketHandler;
+    ThreadPool m_socket_pool{"netsock"};
     std::thread threadOpenAddedConnections;
     std::thread threadOpenConnections;
     std::thread threadMessageHandler;
