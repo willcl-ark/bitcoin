@@ -2749,6 +2749,7 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
 
     auto seed_node_timer = NodeClock::now();
     bool add_addr_fetch{addrman.get().Size() == 0 && !seed_nodes.empty()};
+    bool ibd_try_block_relay{false};
     constexpr std::chrono::seconds ADD_NEXT_SEEDNODE = 10s;
 
     if (!add_fixed_seeds) {
@@ -2897,12 +2898,23 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
         // popped and then dropped by OpenNetworkConnection(), losing them for the
         // next activation and for the dump at shutdown.
         const bool have_anchors{fNetworkActive && WITH_LOCK(m_anchors_mutex, return !m_anchors.empty())};
+        const int target_block_relay{TargetOutboundBlockRelay()};
         if (have_anchors && (nOutboundBlockRelay < m_max_outbound_block_relay)) {
             conn_type = ConnectionType::BLOCK_RELAY;
             anchor = true;
         } else if (nOutboundFullRelay < m_max_outbound_full_relay) {
-            // OUTBOUND_FULL_RELAY
-        } else if (nOutboundBlockRelay < TargetOutboundBlockRelay()) {
+            // During IBD, alternate with block-relay-only connections once initial
+            // full-relay peers are established so full-relay rejections or slow handshakes
+            // do not delay opening the temporary IBD block-relay peers.
+            if (target_block_relay > m_max_outbound_block_relay &&
+                nOutboundFullRelay >= std::min(2, m_max_outbound_full_relay) &&
+                nOutboundBlockRelay < target_block_relay) {
+                ibd_try_block_relay = !ibd_try_block_relay;
+                if (ibd_try_block_relay) {
+                    conn_type = ConnectionType::BLOCK_RELAY;
+                }
+            }
+        } else if (nOutboundBlockRelay < target_block_relay) {
             conn_type = ConnectionType::BLOCK_RELAY;
         } else if (GetTryNewOutboundPeer()) {
             // OUTBOUND_FULL_RELAY
