@@ -1842,4 +1842,20 @@ BOOST_AUTO_TEST_CASE(addlocal_onlynet_externalip)
     fDiscover = discover_orig;
 }
 
+BOOST_AUTO_TEST_CASE(default_outbound_receive_buffer_scaling)
+{
+    constexpr size_t BASE{DEFAULT_MAXRECEIVEBUFFER * 1000};
+    BOOST_CHECK_EQUAL(DefaultOutboundReceiveBufferSize(std::nullopt), BASE);
+    BOOST_CHECK_EQUAL(DefaultOutboundReceiveBufferSize(uint64_t{4} << 30), BASE);
+    BOOST_CHECK_EQUAL(DefaultOutboundReceiveBufferSize((uint64_t{8} << 30) - 1), BASE);
+    if constexpr (sizeof(size_t) >= 8) {
+        BOOST_CHECK_EQUAL(DefaultOutboundReceiveBufferSize(uint64_t{8} << 30), size_t{16} << 20);
+        BOOST_CHECK_EQUAL(DefaultOutboundReceiveBufferSize(uint64_t{15} << 30), size_t{16} << 20);
+        BOOST_CHECK_EQUAL(DefaultOutboundReceiveBufferSize(uint64_t{16} << 30), size_t{32} << 20);
+        BOOST_CHECK_EQUAL(DefaultOutboundReceiveBufferSize(uint64_t{64} << 30), size_t{32} << 20);
+    } else {
+        BOOST_CHECK_EQUAL(DefaultOutboundReceiveBufferSize(uint64_t{64} << 30), BASE);
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

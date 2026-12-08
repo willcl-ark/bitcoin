@@ -2248,6 +2248,9 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     connOptions.m_msgproc = node.peerman.get();
     connOptions.nSendBufferMaxSize = 1000 * args.GetIntArg("-maxsendbuffer", DEFAULT_MAXSENDBUFFER);
     connOptions.nReceiveFloodSize = 1000 * args.GetIntArg("-maxreceivebuffer", DEFAULT_MAXRECEIVEBUFFER);
+    connOptions.nOutboundReceiveFloodSize = args.IsArgSet("-maxreceivebuffer")
+        ? connOptions.nReceiveFloodSize
+        : DefaultOutboundReceiveBufferSize(TryGetTotalRam());
     for (const std::string& added_node : args.GetArgs("-addnode")) {
         // Such a value is not a valid connection target, but would otherwise be
         // treated as one and retried indefinitely.
