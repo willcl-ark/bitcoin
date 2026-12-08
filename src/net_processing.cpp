@@ -147,8 +147,13 @@ static constexpr int MAX_IBD_BLOCKS_IN_TRANSIT_PER_PEER{128};
  *  whenever faster peers are available to serve them. */
 static constexpr int IBD_FRONTIER_WINDOW{64};
 /** Minimum smoothed block delivery time before a peer is considered slow and steered away
- *  from the IBD frontier. */
-static constexpr auto IBD_FRONTIER_SLOW_MIN_TIME{250ms};
+ *  from the IBD frontier when blocks are small. */
+static constexpr auto IBD_FRONTIER_SLOW_MIN_TIME{25ms};
+/** Maximum rate-derived delivery time floor before a peer is steered away from the IBD frontier
+ *  (e.g. >= 500 KB blocks at 2 MB/s). */
+static constexpr auto IBD_FRONTIER_SLOW_MAX_TIME{250ms};
+/** Delivery rate (bytes/sec) used to scale the IBD frontier slow-peer floor by block size. */
+static constexpr size_t IBD_FRONTIER_SLOW_RATE_BPS{2'000'000};
 /** Multiple of the fastest active IBD peer's delivery time above which a peer is steered to
  *  the tail of the download window. */
 static constexpr int IBD_FRONTIER_SLOW_FACTOR{3};
@@ -1755,8 +1760,14 @@ bool PeerManagerImpl::ShouldSkipFrontier(NodeId peer_id, const CNodeState& state
     }
     if (fastest_other == std::chrono::microseconds::max()) return false;
     // Probe unmeasured peers on the tail only while a genuinely fast peer can serve the frontier.
-    if (state.m_block_delivery_time == 0us) return fastest_other <= IBD_FRONTIER_SLOW_MIN_TIME;
-    return state.m_block_delivery_time > IBD_FRONTIER_SLOW_MIN_TIME &&
+    if (state.m_block_delivery_time == 0us) return fastest_other <= IBD_FRONTIER_SLOW_MAX_TIME;
+    const auto rate_floor{std::chrono::microseconds{
+        static_cast<int64_t>(state.m_block_delivery_bytes) * 1'000'000 / static_cast<int64_t>(IBD_FRONTIER_SLOW_RATE_BPS)}};
+    const auto min_slow_time{std::clamp(
+        rate_floor,
+        std::chrono::duration_cast<std::chrono::microseconds>(IBD_FRONTIER_SLOW_MIN_TIME),
+        std::chrono::duration_cast<std::chrono::microseconds>(IBD_FRONTIER_SLOW_MAX_TIME))};
+    return state.m_block_delivery_time > min_slow_time &&
            state.m_block_delivery_time > fastest_other * IBD_FRONTIER_SLOW_FACTOR;
 }
 
