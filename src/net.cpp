@@ -2240,7 +2240,11 @@ void CConnman::SocketHandlerConnected(const std::vector<CNode*>& nodes,
 
         if (sendSet) {
             // Send data
+            const bool was_pause_send{pnode->fPauseSend.load()};
             auto [bytes_sent, data_left] = WITH_LOCK(pnode->cs_vSend, return SocketSendData(*pnode));
+            if (was_pause_send && !pnode->fPauseSend.load()) {
+                WakeMessageHandler();
+            }
             if (bytes_sent) {
                 RecordBytesSent(bytes_sent);
 
@@ -3828,6 +3832,12 @@ void CConnman::Interrupt()
         }
     }
 
+    if (semIBDHelpers) {
+        for (int i = 0; i < m_max_ibd_block_relay; ++i) {
+            semIBDHelpers->release();
+        }
+    }
+
     if (semAddnode) {
         for (int i=0; i<m_max_addnode; i++) {
             semAddnode->release();
@@ -3900,6 +3910,7 @@ void CConnman::StopNodes()
     WITH_LOCK(m_reconnections_mutex, m_reconnections.clear());
     vhListenSocket.clear();
     semOutbound.reset();
+    semIBDHelpers.reset();
     semAddnode.reset();
 }
 
@@ -4096,10 +4107,11 @@ void CConnman::RecordBytesRecv(uint64_t bytes)
 
 void CConnman::RecordBytesSent(uint64_t bytes)
 {
+    m_total_bytes_sent.fetch_add(bytes, std::memory_order_relaxed);
+    if (!m_has_max_outbound_limit.load(std::memory_order_relaxed)) return;
+
     AssertLockNotHeld(m_total_bytes_sent_mutex);
     LOCK(m_total_bytes_sent_mutex);
-
-    nTotalBytesSent += bytes;
 
     const auto now = GetTime<std::chrono::seconds>();
     if (nMaxOutboundCycleStartTime + MAX_UPLOAD_TIMEFRAME < now)
@@ -4148,6 +4160,8 @@ std::chrono::seconds CConnman::GetMaxOutboundTimeLeftInCycle_() const
 
 bool CConnman::OutboundTargetReached(bool historicalBlockServingLimit) const
 {
+    if (!m_has_max_outbound_limit.load(std::memory_order_relaxed)) return false;
+
     AssertLockNotHeld(m_total_bytes_sent_mutex);
     LOCK(m_total_bytes_sent_mutex);
     if (nMaxOutboundLimit == 0)
@@ -4184,9 +4198,7 @@ uint64_t CConnman::GetTotalBytesRecv() const
 
 uint64_t CConnman::GetTotalBytesSent() const
 {
-    AssertLockNotHeld(m_total_bytes_sent_mutex);
-    LOCK(m_total_bytes_sent_mutex);
-    return nTotalBytesSent;
+    return m_total_bytes_sent.load(std::memory_order_relaxed);
 }
 
 ServiceFlags CConnman::GetLocalServices() const

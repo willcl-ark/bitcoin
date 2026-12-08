@@ -107,7 +107,7 @@ inline constexpr bool DEFAULT_FORCEDNSSEED{false};
 inline constexpr bool DEFAULT_DNSSEED{true};
 inline constexpr bool DEFAULT_FIXEDSEEDS{true};
 inline constexpr size_t DEFAULT_MAXRECEIVEBUFFER = 5 * 1000;
-inline constexpr size_t DEFAULT_MAXSENDBUFFER    = 1 * 1000;
+inline constexpr size_t DEFAULT_MAXSENDBUFFER    = 8 * 1000;
 
 /** Default per-connection receive flood buffer for outbound peers, scaled safely with host RAM. */
 size_t DefaultOutboundReceiveBufferSize(std::optional<uint64_t> total_ram_bytes);
@@ -1159,6 +1159,7 @@ public:
         {
             LOCK(m_total_bytes_sent_mutex);
             nMaxOutboundLimit = connOptions.nMaxOutboundLimit;
+            m_has_max_outbound_limit.store(nMaxOutboundLimit > 0, std::memory_order_relaxed);
         }
         vWhitelistedRangeIncoming = connOptions.vWhitelistedRangeIncoming;
         vWhitelistedRangeOutgoing = connOptions.vWhitelistedRangeOutgoing;
@@ -1662,12 +1663,13 @@ private:
     // Network usage totals
     mutable Mutex m_total_bytes_sent_mutex;
     std::atomic<uint64_t> nTotalBytesRecv{0};
-    uint64_t nTotalBytesSent GUARDED_BY(m_total_bytes_sent_mutex) {0};
+    std::atomic<uint64_t> m_total_bytes_sent{0};
+    std::atomic<bool> m_has_max_outbound_limit{false};
 
     // outbound limit & stats
     uint64_t nMaxOutboundTotalBytesSentInCycle GUARDED_BY(m_total_bytes_sent_mutex) {0};
     std::chrono::seconds nMaxOutboundCycleStartTime GUARDED_BY(m_total_bytes_sent_mutex) {0};
-    uint64_t nMaxOutboundLimit GUARDED_BY(m_total_bytes_sent_mutex);
+    uint64_t nMaxOutboundLimit GUARDED_BY(m_total_bytes_sent_mutex){0};
 
     // P2P timeout in seconds
     std::chrono::seconds m_peer_connect_timeout;
