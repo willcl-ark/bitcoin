@@ -1930,7 +1930,7 @@ bool CConnman::AddConnection(const std::string& address, ConnectionType conn_typ
         max_connections = m_max_outbound_full_relay;
         break;
     case ConnectionType::BLOCK_RELAY:
-        max_connections = m_max_outbound_block_relay;
+        max_connections = m_max_outbound_block_relay + (m_ibd_extra_block_relay_peers ? m_max_ibd_extra_block_relay : 0);
         break;
     // no limit for ADDR_FETCH because -seednode has no limit either
     case ConnectionType::ADDR_FETCH:
@@ -2589,6 +2589,27 @@ void CConnman::SetIBDExtraBlockRelayPeers(bool flag)
         LogDebug(BCLog::NET, "setting IBD extra block-relay-only peers=%s (target=%d)\n",
                  flag ? "true" : "false", TargetOutboundBlockRelay());
     }
+}
+
+bool CConnman::IsIBDExtraBlockRelayPeer(NodeId id) const
+{
+    AssertLockNotHeld(m_nodes_mutex);
+    if (!m_ibd_extra_block_relay_peers || m_max_ibd_extra_block_relay <= 0) return false;
+    std::vector<std::pair<NodeClock::time_point, NodeId>> block_relay_peers;
+    {
+        LOCK(m_nodes_mutex);
+        for (const CNode* pnode : m_nodes) {
+            if (pnode->fSuccessfullyConnected && !pnode->fDisconnect && pnode->IsBlockOnlyConn()) {
+                block_relay_peers.emplace_back(pnode->m_connected, pnode->GetId());
+            }
+        }
+    }
+    if (static_cast<int>(block_relay_peers.size()) <= m_max_outbound_block_relay) return false;
+    std::sort(block_relay_peers.begin(), block_relay_peers.end());
+    for (size_t i{static_cast<size_t>(m_max_outbound_block_relay)}; i < block_relay_peers.size(); ++i) {
+        if (block_relay_peers[i].second == id) return true;
+    }
+    return false;
 }
 
 // Return the number of outbound connections that are full relay (not blocks only)

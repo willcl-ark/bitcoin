@@ -172,6 +172,18 @@ static constexpr int IBD_SLOW_PAUSE_MIN_FAST_PEERS{4};
 static constexpr auto IBD_SLOW_PEER_COOLDOWN{60s};
 /** Maximum backed-off duration to pause new IBD block requests to a persistently slow peer. */
 static constexpr auto IBD_SLOW_PEER_COOLDOWN_MAX{5min};
+/** Minimum delivery rate (bytes/sec) below which a temporary extra IBD block-relay peer
+ *  may be rotated out when enough faster peers are active. */
+static constexpr size_t IBD_EXTRA_PEER_ROTATE_RATE_BPS{2'000'000};
+/** Minimum multiple faster that at least IBD_SLOW_PAUSE_MIN_FAST_PEERS active peers must
+ *  be before rotating out a slow temporary extra IBD block-relay peer. */
+static constexpr int IBD_EXTRA_PEER_ROTATE_FACTOR{4};
+/** Minimum connection age before a temporary extra IBD block-relay peer may be rotated. */
+static constexpr auto IBD_EXTRA_PEER_ROTATE_MIN_AGE{90s};
+/** Minimum global interval between temporary extra IBD block-relay peer rotations. */
+static constexpr auto IBD_EXTRA_PEER_ROTATE_COOLDOWN{60s};
+/** Minimum addrman entries required before rotating a slow temporary IBD block-relay peer. */
+static constexpr size_t IBD_EXTRA_PEER_ROTATE_MIN_ADDRMAN{32};
 /** Minimum number of heights ahead of the active tip eligible for proactive duplicate
  *  hedging; scales with IBDDownloadWindow() / 64 up to MAX_IBD_HEDGE_WINDOW. */
 static constexpr int IBD_HEDGE_WINDOW{16};
@@ -1126,6 +1138,10 @@ private:
      *  while enough faster peers are actively available to download. */
     bool ShouldPauseSlowIBDPeer(NodeId peer_id, const CNodeState& state, std::chrono::microseconds now) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
+    /** Return true if a peer is slower than `min_rate_bps` (minimum IBD_SLOW_PAUSE_MIN_TIME)
+     *  and at least `factor` times slower than IBD_SLOW_PAUSE_MIN_FAST_PEERS active peers. */
+    bool IsMuchSlowerThanFastIBDPeers(NodeId peer_id, const CNodeState& state, std::chrono::microseconds now, size_t min_rate_bps, int factor) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
     /** Return the effective IBD block download window size, scaling with -blockcache above the
      *  default for unpruned nodes while staying bounded by recent block sizes. */
     int IBDDownloadWindow() const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
@@ -1181,6 +1197,8 @@ private:
     uint64_t m_hedges_issued GUARDED_BY(cs_main){0};
     uint64_t m_duplicate_blocks_received GUARDED_BY(cs_main){0};
     uint64_t m_duplicate_block_bytes GUARDED_BY(cs_main){0};
+    /** Last time a persistently slow temporary IBD block-relay peer was rotated out. */
+    std::chrono::microseconds m_last_ibd_extra_peer_rotate GUARDED_BY(cs_main){0us};
 
     /** When our tip was last updated. */
     std::atomic<std::chrono::seconds> m_last_tip_update{0s};
@@ -1773,19 +1791,20 @@ bool PeerManagerImpl::ShouldSkipFrontier(NodeId peer_id, const CNodeState& state
            state.m_block_delivery_time > fastest_other * IBD_FRONTIER_SLOW_FACTOR;
 }
 
-bool PeerManagerImpl::ShouldPauseSlowIBDPeer(NodeId peer_id, const CNodeState& state, std::chrono::microseconds now) const
+bool PeerManagerImpl::IsMuchSlowerThanFastIBDPeers(NodeId peer_id, const CNodeState& state, std::chrono::microseconds now, size_t min_rate_bps, int factor) const
 {
     AssertLockHeld(cs_main);
+    if (state.m_block_delivery_time == 0us) return false;
     const auto rate_floor{std::chrono::microseconds{
-        static_cast<int64_t>(state.m_block_delivery_bytes) * 1'000'000 / static_cast<int64_t>(IBD_SLOW_PAUSE_RATE_BPS)}};
-    const auto min_pause_time{std::max(
+        static_cast<int64_t>(state.m_block_delivery_bytes) * 1'000'000 / static_cast<int64_t>(min_rate_bps)}};
+    const auto min_slow_time{std::max(
         std::chrono::duration_cast<std::chrono::microseconds>(IBD_SLOW_PAUSE_MIN_TIME),
         rate_floor)};
-    if (state.m_block_delivery_time <= min_pause_time) return false;
+    if (state.m_block_delivery_time <= min_slow_time) return false;
     const CBlockIndex* const active_tip{m_chainman.ActiveTip()};
     if (!active_tip) return false;
 
-    const auto fast_cutoff{state.m_block_delivery_time / IBD_SLOW_PAUSE_FACTOR};
+    const auto fast_cutoff{state.m_block_delivery_time / factor};
     int faster_peers{0};
     for (const auto& [other_id, other] : m_node_states) {
         if (other_id == peer_id) continue;
@@ -1800,6 +1819,11 @@ bool PeerManagerImpl::ShouldPauseSlowIBDPeer(NodeId peer_id, const CNodeState& s
         }
     }
     return false;
+}
+
+bool PeerManagerImpl::ShouldPauseSlowIBDPeer(NodeId peer_id, const CNodeState& state, std::chrono::microseconds now) const
+{
+    return IsMuchSlowerThanFastIBDPeers(peer_id, state, now, IBD_SLOW_PAUSE_RATE_BPS, IBD_SLOW_PAUSE_FACTOR);
 }
 
 int PeerManagerImpl::IBDDownloadWindow() const
@@ -7386,6 +7410,27 @@ bool PeerManagerImpl::SendMessages(CNode& node)
         // Whether this pass of requests is in initial block download (ChainstateManager::IsInitialBlockDownload()):
         // read once, for how many and for whom.
         const bool request_in_ibd{m_chainman.IsInitialBlockDownload()};
+        // Rotate persistently slow temporary extra IBD block-relay-only peers (never touching
+        // permanent full-relay peers or the base block-relay-only slots) so slow cohorts can
+        // discover faster peers without causing churn on bandwidth-constrained nodes.
+        if (request_in_ibd &&
+            node.IsBlockOnlyConn() &&
+            !node.HasPermission(NetPermissionFlags::NoBan) &&
+            state.vBlocksInFlight.empty() &&
+            (!state.fSyncStarted || nSyncStarted > 1 || m_chainman.m_best_header->Time() > now - 24h) &&
+            now >= node.m_connected + IBD_EXTRA_PEER_ROTATE_MIN_AGE &&
+            (m_last_ibd_extra_peer_rotate == 0us || current_time >= m_last_ibd_extra_peer_rotate + IBD_EXTRA_PEER_ROTATE_COOLDOWN) &&
+            m_addrman.Size() >= IBD_EXTRA_PEER_ROTATE_MIN_ADDRMAN &&
+            IsMuchSlowerThanFastIBDPeers(node.GetId(), state, current_time, IBD_EXTRA_PEER_ROTATE_RATE_BPS, IBD_EXTRA_PEER_ROTATE_FACTOR) &&
+            m_connman.IsIBDExtraBlockRelayPeer(node.GetId())) {
+            m_last_ibd_extra_peer_rotate = current_time;
+            LogDebug(BCLog::NET, "Rotating slow temporary IBD block-relay peer=%d (delivery=%dms, bytes=%u)\n",
+                node.GetId(),
+                std::chrono::duration_cast<std::chrono::milliseconds>(state.m_block_delivery_time).count(),
+                state.m_block_delivery_bytes);
+            node.fDisconnect = true;
+            return true;
+        }
         if (state.m_ibd_slow_pause_until != 0us && current_time >= state.m_ibd_slow_pause_until && state.vBlocksInFlight.empty()) {
             state.m_ibd_slow_pause_until = 0us;
             state.m_block_delivery_time = 0us;

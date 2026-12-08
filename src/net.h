@@ -1365,6 +1365,9 @@ public:
 
     void StartExtraBlockRelayPeers();
     void SetIBDExtraBlockRelayPeers(bool flag);
+    /** Return true if `id` is a temporary extra IBD block-relay-only connection
+     *  (strictly excluding the oldest `m_max_outbound_block_relay` base slots). */
+    bool IsIBDExtraBlockRelayPeer(NodeId id) const EXCLUSIVE_LOCKS_REQUIRED(!m_nodes_mutex);
 
     // Count the number of full-relay peer we have.
     int GetFullOutboundConnCount() const EXCLUSIVE_LOCKS_REQUIRED(!m_nodes_mutex);

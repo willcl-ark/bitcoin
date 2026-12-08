@@ -91,6 +91,7 @@ class IBDFrontierTest(BitcoinTestFramework):
         self.test_frontier_hedging()
         self.test_hedge_disconnect_cleanup()
         self.test_slow_peer_pause()
+        self.test_rotate_slow_extra_block_relay()
 
     def test_latency_aware_headers_sync(self):
         self.log.info("Test latency-aware initial headers sync starts on a much lower-RTT peer")
@@ -395,6 +396,120 @@ class IBDFrontierTest(BitcoinTestFramework):
         self.wait_until(lambda: len(slow_peer.outstanding()) > 1)
         assert slow_peer.is_connected
 
+        node.disconnect_p2ps()
+
+    def test_rotate_slow_extra_block_relay(self):
+        self.log.info("Test that only slow extra IBD block-relay peers rotate, never base block-relay or full-relay peers")
+        self.restart_node(0)
+        node = self.nodes[0]
+        self.mocktime = int(time.time())
+        node.setmocktime(self.mocktime)
+
+        # Populate addrman above IBD_EXTRA_PEER_ROTATE_MIN_ADDRMAN (32).
+        for i in range(40):
+            node.addpeeraddress(f"1.{i + 1}.0.1", 8333)
+
+        blocks = {}
+        initial_height = node.getblockcount()
+        prev_hash = int(node.getbestblockhash(), 16)
+        block_time = node.getblock(node.getbestblockhash())["time"] + 1
+        headers = []
+        for offset in range(1, 600):
+            height = initial_height + offset
+            block = create_block(prev_hash, create_coinbase(height), ntime=block_time + offset)
+            block.solve()
+            blocks[block.hash_int] = block
+            headers.append(CBlockHeader(block))
+            prev_hash = block.hash_int
+
+        # Connect 4 fast full-relay peers.
+        fast_peers = []
+        for i in range(4):
+            p = node.add_outbound_p2p_connection(ControlledPeer(), p2p_idx=i, connection_type="outbound-full-relay")
+            p.send_and_ping(msg_headers(headers))
+            self.wait_until(lambda p=p: len(p.outstanding()) > 0)
+            p.deliver_one(blocks)
+            p.sync_with_ping()
+            fast_peers.append(p)
+
+        # Connect 2 base block-relay-only peers (oldest, must remain protected).
+        base_br = []
+        for i in range(2):
+            self.mocktime += 1
+            node.setmocktime(self.mocktime)
+            p = node.add_outbound_p2p_connection(ControlledPeer(), p2p_idx=4 + i, connection_type="block-relay-only")
+            p.send_and_ping(msg_headers(headers))
+            self.wait_until(lambda p=p: len(p.outstanding()) > 0)
+            self.mocktime += 2
+            node.setmocktime(self.mocktime)
+            p.deliver_one(blocks)
+            p.sync_with_ping()
+            base_br.append(p)
+
+        # Connect 2 extra IBD block-relay-only peers (newer, eligible for rotation once >= 90s old).
+        extra_br = []
+        for i in range(2):
+            self.mocktime += 1
+            node.setmocktime(self.mocktime)
+            p = node.add_outbound_p2p_connection(ControlledPeer(), p2p_idx=6 + i, connection_type="block-relay-only")
+            p.send_and_ping(msg_headers(headers))
+            self.wait_until(lambda p=p: len(p.outstanding()) > 0)
+            self.mocktime += 2
+            node.setmocktime(self.mocktime)
+            p.deliver_one(blocks)
+            p.sync_with_ping()
+            extra_br.append(p)
+
+        # Advance past 90s min age with all 4 fast peers still active.
+        self.mocktime += 95
+        node.setmocktime(self.mocktime)
+        # Base block-relay peers must remain connected; exactly one extra peer rotates per 60s cooldown.
+        for p in base_br:
+            p.sync_with_ping()
+            if p.outstanding():
+                self.mocktime += 2
+                node.setmocktime(self.mocktime)
+                while p.outstanding():
+                    p.deliver_one(blocks)
+                p.sync_with_ping()
+        for p in extra_br:
+            try:
+                p.sync_with_ping()
+            except (AssertionError, OSError):
+                continue
+            if p.is_connected and p.outstanding():
+                self.mocktime += 2
+                node.setmocktime(self.mocktime)
+                while p.outstanding():
+                    p.deliver_one(blocks)
+                try:
+                    p.sync_with_ping()
+                except (AssertionError, OSError):
+                    pass
+
+        self.wait_until(lambda: sum(1 for p in extra_br if not p.is_connected) == 1)
+        assert all(p.is_connected for p in fast_peers)
+        assert all(p.is_connected for p in base_br)
+
+        # Remaining extra peer is protected by the 60s global rotation cooldown, then rotates after +61s.
+        remaining = next(p for p in extra_br if p.is_connected)
+        remaining.sync_with_ping()
+        assert remaining.is_connected
+
+        self.mocktime += 61
+        node.setmocktime(self.mocktime)
+        try:
+            remaining.sync_with_ping()
+        except (AssertionError, OSError):
+            pass
+        if remaining.is_connected and remaining.outstanding():
+            self.mocktime += 2
+            node.setmocktime(self.mocktime)
+            while remaining.outstanding():
+                remaining.deliver_one(blocks)
+        remaining.wait_for_disconnect()
+        assert all(p.is_connected for p in fast_peers)
+        assert all(p.is_connected for p in base_br)
         node.disconnect_p2ps()
 
 
