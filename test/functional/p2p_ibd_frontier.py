@@ -29,8 +29,8 @@ from test_framework.util import (
     assert_greater_than,
 )
 
-IBD_FRONTIER_WINDOW = 64
-NUM_BLOCKS = 200
+IBD_FRONTIER_WINDOW = 256
+NUM_BLOCKS = 350
 
 
 class ControlledPeer(P2PInterface):

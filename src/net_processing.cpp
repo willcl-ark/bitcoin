@@ -143,8 +143,9 @@ static constexpr size_t MAX_IBD_BYTES_IN_TRANSIT_PER_PEER{64 * 1024 * 1024};
 /** Maximum blocks to keep in flight from a single peer during initial block download,
  *  even when blocks are small, so one peer cannot monopolize the download window. */
 static constexpr int MAX_IBD_BLOCKS_IN_TRANSIT_PER_PEER{128};
-/** Number of heights ahead of the download window base reserved for fast peers during IBD
- *  whenever faster peers are available to serve them. */
+/** Minimum number of heights ahead of the download window base reserved for fast peers
+ *  during IBD; scales with IBDDownloadWindow() / 4 so tail-assigned slow peers stay
+ *  well ahead of the tip during small-block IBD. */
 static constexpr int IBD_FRONTIER_WINDOW{64};
 /** Minimum smoothed block delivery time before a peer is considered slow and steered away
  *  from the IBD frontier when blocks are small. */
@@ -171,9 +172,10 @@ static constexpr int IBD_SLOW_PAUSE_MIN_FAST_PEERS{4};
 static constexpr auto IBD_SLOW_PEER_COOLDOWN{60s};
 /** Maximum backed-off duration to pause new IBD block requests to a persistently slow peer. */
 static constexpr auto IBD_SLOW_PEER_COOLDOWN_MAX{5min};
-/** Number of heights ahead of the active tip eligible for proactive duplicate hedging when
- *  a single peer is holding a block on the wire. */
+/** Minimum number of heights ahead of the active tip eligible for proactive duplicate
+ *  hedging; scales with IBDDownloadWindow() / 64 up to MAX_IBD_HEDGE_WINDOW. */
 static constexpr int IBD_HEDGE_WINDOW{16};
+static constexpr int MAX_IBD_HEDGE_WINDOW{64};
 /** Minimum wait before hedging a small frontier block from a faster peer. */
 static constexpr auto IBD_HEDGE_MIN_DELAY{250ms};
 /** Maximum rate-derived wait floor before hedging a large frontier block (e.g. >= 2 MB). */
@@ -1843,7 +1845,8 @@ const CBlockIndex* PeerManagerImpl::MaybeFindFrontierHedge(const Peer& peer, con
     if (state.pindexBestKnownBlock->GetAncestor(active_tip->nHeight) != active_tip) return nullptr;
 
     const int start_height{active_tip->nHeight + 1};
-    const int end_height{std::min(active_tip->nHeight + IBD_HEDGE_WINDOW, state.pindexBestKnownBlock->nHeight)};
+    const int hedge_window{std::clamp(IBDDownloadWindow() / 64, IBD_HEDGE_WINDOW, MAX_IBD_HEDGE_WINDOW)};
+    const int end_height{std::min(active_tip->nHeight + hedge_window, state.pindexBestKnownBlock->nHeight)};
     if (end_height < start_height) return nullptr;
 
     std::vector<const CBlockIndex*> frontier(end_height - start_height + 1);
@@ -1953,7 +1956,8 @@ void PeerManagerImpl::FindNextBlocksToDownload(const Peer& peer, unsigned int co
 
     int min_height{0};
     if (beyond_tip && m_chainman.IsInitialBlockDownload()) {
-        const int frontier_end{window_base + IBD_FRONTIER_WINDOW};
+        const int frontier_window{std::max(IBD_FRONTIER_WINDOW, download_window / 4)};
+        const int frontier_end{window_base + frontier_window};
         if (state->pindexBestKnownBlock->nHeight > frontier_end) {
             if (const CBlockIndex* frontier_block{state->pindexBestKnownBlock->GetAncestor(frontier_end)};
                 frontier_block && ShouldSkipFrontier(peer.m_id, *state, *frontier_block, GetTime<std::chrono::microseconds>())) {
