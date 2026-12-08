@@ -17,6 +17,7 @@
 
 #include <deque>
 #include <stdexcept>
+#include <unordered_set>
 #include <vector>
 
 // A compressed CBlockHeader, which leaves out the prevhash
@@ -134,6 +135,32 @@ public:
 
     /** Return the amount of work in the chain received during the PRESYNC phase. */
     arith_uint256 GetPresyncWork() const { return m_current_chain_work; }
+
+    /** Cryptographic 256-bit checkpoint recorded during PRESYNC for parallel REDOWNLOAD. */
+    struct Anchor {
+        int64_t height{0};
+        uint256 hash;
+        uint32_t nBits{0};
+    };
+
+    static constexpr size_t INITIAL_ANCHOR_STRIDE{2000};
+    static constexpr size_t MAX_PRESYNC_ANCHORS{1024};
+
+    /** Return bounded power-of-two stride anchors recorded during PRESYNC (valid in REDOWNLOAD). */
+    const std::vector<Anchor>& GetPresyncAnchors() const { return m_presync_anchors; }
+
+    /** Return the current height stride between recorded presync anchors. */
+    size_t GetAnchorStride() const { return m_anchor_stride; }
+
+    /**
+     * Verify a contiguous segment of headers bounded at both ends by 256-bit PRESYNC anchors.
+     * Checks exact segment length, prev-hash continuity from start.hash to end.hash,
+     * permitted difficulty transitions starting from start.nBits, and proof-of-work.
+     */
+    static bool VerifyAnchoredSegment(std::span<const CBlockHeader> headers,
+                                      const Anchor& start,
+                                      const Anchor& end,
+                                      const Consensus::Params& consensus_params);
 
     /** Construct a HeadersSyncState object representing a headers sync via this
      *  download-twice mechanism).
@@ -286,6 +313,95 @@ private:
 
     /** Current state of our headers sync. */
     State m_download_state{State::PRESYNC};
+
+    /** Bounded power-of-two stride 256-bit anchor checkpoints recorded during PRESYNC. */
+    std::vector<Anchor> m_presync_anchors;
+    size_t m_anchor_stride{INITIAL_ANCHOR_STRIDE};
+};
+
+/**
+ * Coordinates parallel REDOWNLOAD of verified PRESYNC header segments across multiple peers.
+ *
+ * Each segment is anchored at both ends by 256-bit block hashes recorded during PRESYNC, so
+ * any connected peer can serve any segment independently without weakening anti-DoS guarantees.
+ * Memory is bounded by only dispatching segments within MAX_INFLIGHT_WINDOW of the next
+ * unaccepted segment index.
+ */
+class ParallelHeadersRedownload
+{
+public:
+    static constexpr size_t MAX_INFLIGHT_WINDOW{16};
+    static constexpr std::chrono::seconds SEGMENT_TIMEOUT{std::chrono::seconds{15}};
+    static constexpr std::chrono::seconds MAX_IDLE_TIMEOUT{std::chrono::seconds{60}};
+
+    struct SegmentAssignment {
+        size_t index{0};
+        HeadersSyncState::Anchor start;
+        HeadersSyncState::Anchor end;
+    };
+
+    struct SubmitResult {
+        //! True if this peer had an assigned segment whose start hash matched headers[0].hashPrevBlock.
+        bool matched{false};
+        //! True if the segment passed full 256-bit anchor, difficulty, and PoW verification.
+        bool valid{false};
+        //! True if an assigned segment was released back to PENDING for reassignment to another peer.
+        bool released{false};
+        //! Contiguous verified headers ready to feed into ProcessNewBlockHeaders in height order.
+        std::vector<CBlockHeader> ready_headers;
+        //! True once every segment has been accepted.
+        bool complete{false};
+    };
+
+    ParallelHeadersRedownload(std::vector<HeadersSyncState::Anchor> anchors,
+                              const Consensus::Params& consensus_params,
+                              NodeId trigger_peer = -1,
+                              SteadyClock::time_point started_at = SteadyClock::now());
+
+    bool Complete() const { return m_next_to_accept >= m_segments.size(); }
+    bool TimedOut(SteadyClock::time_point now) const { return !Complete() && now >= m_last_progress_at + MAX_IDLE_TIMEOUT; }
+    size_t NumSegments() const { return m_segments.size(); }
+    size_t AcceptedSegments() const { return m_next_to_accept; }
+    bool HasAssignedSegment(NodeId peer_id) const;
+
+    /** Assign the next available segment within the bounded reorder window to `peer_id`. */
+    std::optional<SegmentAssignment> AssignSegment(NodeId peer_id, SteadyClock::time_point now);
+
+    /** Verify and record headers returned by `peer_id`, draining any contiguous ready prefix. */
+    SubmitResult SubmitHeaders(NodeId peer_id, std::span<const CBlockHeader> headers, SteadyClock::time_point now = SteadyClock::now());
+
+    /**
+     * Release any in-flight segment assigned to `peer_id` so another peer can fetch it.
+     * When `exclude_peer` is true and a segment was released from a non-trigger peer, exclude
+     * that peer from further assignments in this redownload session. Returns true if released.
+     */
+    bool ReleasePeer(NodeId peer_id, bool exclude_peer = false);
+
+private:
+    enum class SegState : uint8_t {
+        PENDING,
+        IN_FLIGHT,
+        VERIFIED,
+        ACCEPTED,
+    };
+
+    struct Segment {
+        HeadersSyncState::Anchor start;
+        HeadersSyncState::Anchor end;
+        SegState state{SegState::PENDING};
+        NodeId assigned_peer{-1};
+        SteadyClock::time_point assigned_at{};
+        std::vector<CBlockHeader> headers{};
+    };
+
+    void ReclaimTimedOut(SteadyClock::time_point now);
+
+    const Consensus::Params& m_consensus_params;
+    const NodeId m_trigger_peer;
+    SteadyClock::time_point m_last_progress_at;
+    std::vector<Segment> m_segments;
+    std::unordered_set<NodeId> m_excluded_peers;
+    size_t m_next_to_accept{0};
 };
 
 #endif // BITCOIN_HEADERSSYNC_H

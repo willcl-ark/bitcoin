@@ -262,4 +262,125 @@ BOOST_AUTO_TEST_CASE(system_clock_lagging_behind_chain_start)
     BOOST_CHECK_THROW(CreateState(), HeadersSyncState::SystemClockError);
 }
 
+BOOST_AUTO_TEST_CASE(presync_anchors_and_parallel_redownload)
+{
+    const auto& chain{FirstChain()};
+    HeadersSyncState hss{CreateState()};
+    BOOST_REQUIRE_EQUAL(hss.GetState(), State::PRESYNC);
+
+    for (size_t offset = 0; offset < chain.size(); offset += MAX_HEADERS_RESULTS) {
+        const size_t len{std::min<size_t>(MAX_HEADERS_RESULTS, chain.size() - offset)};
+        auto res{hss.ProcessNextHeaders(std::span{chain}.subspan(offset, len), len == MAX_HEADERS_RESULTS)};
+        BOOST_REQUIRE(res.success);
+    }
+    BOOST_REQUIRE_EQUAL(hss.GetState(), State::REDOWNLOAD);
+
+    const auto& anchors{hss.GetPresyncAnchors()};
+    BOOST_REQUIRE_EQUAL(hss.GetAnchorStride(), HeadersSyncState::INITIAL_ANCHOR_STRIDE);
+    // Anchors: genesis (0), 2000, 4000, ..., 14000, and final target (14999).
+    BOOST_REQUIRE_EQUAL(anchors.size(), 9U);
+    BOOST_CHECK_EQUAL(anchors.front().height, 0);
+    BOOST_CHECK_EQUAL(anchors.front().hash, genesis.GetHash());
+    BOOST_CHECK_EQUAL(anchors.back().height, static_cast<int64_t>(chain.size()));
+    BOOST_CHECK_EQUAL(anchors.back().hash, chain.back().GetHash());
+
+    const auto& consensus{Params().GetConsensus()};
+    // Valid anchored segment verifies cleanly.
+    BOOST_CHECK(HeadersSyncState::VerifyAnchoredSegment(
+        std::span{chain}.subspan(0, 2000), anchors[0], anchors[1], consensus));
+    // Truncated segment fails.
+    BOOST_CHECK(!HeadersSyncState::VerifyAnchoredSegment(
+        std::span{chain}.subspan(0, 1999), anchors[0], anchors[1], consensus));
+    // Tampered header fails.
+    std::vector<CBlockHeader> tampered(chain.begin(), chain.begin() + 2000);
+    tampered[1000].nNonce ^= 1;
+    BOOST_CHECK(!HeadersSyncState::VerifyAnchoredSegment(tampered, anchors[0], anchors[1], consensus));
+
+    // Drive ParallelHeadersRedownload across multiple peers with out-of-order completion,
+    // corrupted submission rejection, fork-peer failover, timeout reclamation, and disconnect.
+    SteadyClock::time_point now{1000s};
+    ParallelHeadersRedownload par{anchors, consensus, /*trigger_peer=*/2, now};
+    BOOST_REQUIRE_EQUAL(par.NumSegments(), 8U);
+    BOOST_CHECK(!par.Complete());
+
+    auto seg0{par.AssignSegment(/*peer_id=*/1, now)};
+    auto seg1{par.AssignSegment(/*peer_id=*/2, now)};
+    auto seg2{par.AssignSegment(/*peer_id=*/3, now)};
+    BOOST_REQUIRE(seg0 && seg1 && seg2);
+    BOOST_CHECK_EQUAL(seg0->index, 0U);
+    BOOST_CHECK_EQUAL(seg1->index, 1U);
+    BOOST_CHECK_EQUAL(seg2->index, 2U);
+    // Same peer cannot hold two segments concurrently.
+    BOOST_CHECK(!par.AssignSegment(/*peer_id=*/1, now));
+
+    // Peer 2 delivers segment 1 BEFORE peer 1 delivers segment 0: verified & buffered, not released yet.
+    auto r1{par.SubmitHeaders(2, std::span{chain}.subspan(2000, 2000), now)};
+    BOOST_CHECK(r1.matched);
+    BOOST_CHECK(r1.valid);
+    BOOST_CHECK(r1.ready_headers.empty());
+    BOOST_CHECK(!r1.complete);
+
+    // Peer 1 sends tampered segment 0: matched, rejected, returned to PENDING, and peer 1 excluded.
+    auto r0_bad{par.SubmitHeaders(1, tampered, now)};
+    BOOST_CHECK(r0_bad.matched);
+    BOOST_CHECK(!r0_bad.valid);
+    BOOST_CHECK(r0_bad.released);
+    BOOST_CHECK(r0_bad.ready_headers.empty());
+    BOOST_CHECK(!par.AssignSegment(/*peer_id=*/1, now));
+
+    // Peer 2 picks up segment 0 and delivers valid headers -> coalesces segments 0 and 1!
+    auto seg0_retry{par.AssignSegment(2, now)};
+    BOOST_REQUIRE(seg0_retry);
+    BOOST_CHECK_EQUAL(seg0_retry->index, 0U);
+    auto r0_ok{par.SubmitHeaders(2, std::span{chain}.subspan(0, 2000), now)};
+    BOOST_CHECK(r0_ok.matched);
+    BOOST_CHECK(r0_ok.valid);
+    BOOST_REQUIRE_EQUAL(r0_ok.ready_headers.size(), 4000U);
+    BOOST_CHECK_EQUAL(r0_ok.ready_headers.front().GetHash(), chain[0].GetHash());
+    BOOST_CHECK_EQUAL(r0_ok.ready_headers.back().GetHash(), chain[3999].GetHash());
+
+    // Peer 3 replies to segment 2 with headers from another fork (genesis fallback):
+    // segment is immediately released back to PENDING and peer 3 is excluded.
+    auto r2_fork{par.SubmitHeaders(3, std::span{chain}.subspan(0, 2000), now)};
+    BOOST_CHECK(!r2_fork.matched);
+    BOOST_CHECK(r2_fork.released);
+    BOOST_CHECK(!par.AssignSegment(/*peer_id=*/3, now));
+
+    // Peer 4 picks up segment 2, then returns empty headers -> excluded and released.
+    auto seg2_reassigned{par.AssignSegment(4, now)};
+    BOOST_REQUIRE(seg2_reassigned);
+    BOOST_CHECK_EQUAL(seg2_reassigned->index, 2U);
+    BOOST_CHECK(par.ReleasePeer(4, /*exclude_peer=*/true));
+    BOOST_CHECK(!par.AssignSegment(/*peer_id=*/4, now));
+
+    // Peer 6 picks up segment 2, then stalls past SEGMENT_TIMEOUT -> reclaimed for peer 5.
+    auto seg2_stalled{par.AssignSegment(6, now)};
+    BOOST_REQUIRE(seg2_stalled);
+    BOOST_CHECK_EQUAL(seg2_stalled->index, 2U);
+    now += ParallelHeadersRedownload::SEGMENT_TIMEOUT;
+    auto seg2_timeout{par.AssignSegment(5, now)};
+    BOOST_REQUIRE(seg2_timeout);
+    BOOST_CHECK_EQUAL(seg2_timeout->index, 2U);
+
+    // Finish all remaining segments (2..7) and verify every header arrives in exact chain order.
+    size_t accepted_count{r0_ok.ready_headers.size()};
+    auto r2{par.SubmitHeaders(5, std::span{chain}.subspan(4000, 2000), now)};
+    BOOST_REQUIRE(r2.matched && r2.valid);
+    accepted_count += r2.ready_headers.size();
+
+    for (size_t idx = 3; idx < par.NumSegments(); ++idx) {
+        auto seg{par.AssignSegment(10 + static_cast<NodeId>(idx), now)};
+        BOOST_REQUIRE(seg);
+        BOOST_CHECK_EQUAL(seg->index, idx);
+        const size_t start_off{static_cast<size_t>(seg->start.height)};
+        const size_t seg_len{static_cast<size_t>(seg->end.height - seg->start.height)};
+        auto res{par.SubmitHeaders(10 + static_cast<NodeId>(idx), std::span{chain}.subspan(start_off, seg_len), now)};
+        BOOST_REQUIRE(res.matched && res.valid);
+        accepted_count += res.ready_headers.size();
+        BOOST_CHECK_EQUAL(res.complete, idx + 1 == par.NumSegments());
+    }
+    BOOST_CHECK(par.Complete());
+    BOOST_CHECK_EQUAL(accepted_count, chain.size());
+}
+
 BOOST_AUTO_TEST_SUITE_END()

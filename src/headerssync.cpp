@@ -49,6 +49,7 @@ HeadersSyncState::HeadersSyncState(NodeId id,
             FormatISO8601DateTime(chain_start.GetMedianTimePast()))};
     }
     m_max_commitments = 6 * max_seconds_since_start / m_params.commitment_period;
+    m_presync_anchors.push_back(Anchor{m_chain_start.nHeight, m_chain_start.GetBlockHash(), m_chain_start.nBits});
 
     LogDebug(BCLog::NET, "Initial headers sync started with peer=%d: height=%i, max_commitments=%i, min_work=%s\n", m_id, m_current_height, m_max_commitments, m_minimum_required_work.ToString());
 }
@@ -66,6 +67,7 @@ void HeadersSyncState::Finalize()
     m_redownload_buffer_first_prev_hash.SetNull();
     m_process_all_remaining_headers = false;
     m_current_height = 0;
+    ClearShrink(m_presync_anchors);
 
     m_download_state = State::FINAL;
 }
@@ -171,6 +173,9 @@ bool HeadersSyncState::ValidateAndStoreHeadersCommitments(std::span<const CBlock
     }
 
     if (m_current_chain_work >= m_minimum_required_work) {
+        if (m_presync_anchors.empty() || m_presync_anchors.back().height < m_current_height) {
+            m_presync_anchors.push_back(Anchor{m_current_height, m_last_header_received.GetHash(), m_last_header_received.nBits});
+        }
         m_redownloaded_headers.clear();
         m_redownload_buffer_last_height = m_chain_start.nHeight;
         m_redownload_buffer_first_prev_hash = m_chain_start.GetBlockHash();
@@ -213,11 +218,51 @@ bool HeadersSyncState::ValidateAndProcessSingleHeader(const CBlockHeader& curren
         }
     }
 
+    const uint64_t rel_height{static_cast<uint64_t>(next_height - m_chain_start.nHeight)};
+    if (rel_height % m_anchor_stride == 0) {
+        if (m_presync_anchors.size() >= MAX_PRESYNC_ANCHORS) {
+            size_t out{0};
+            for (size_t i = 0; i < m_presync_anchors.size(); i += 2) {
+                m_presync_anchors[out++] = m_presync_anchors[i];
+            }
+            m_presync_anchors.resize(out);
+            m_anchor_stride *= 2;
+        }
+        if (rel_height % m_anchor_stride == 0) {
+            m_presync_anchors.push_back(Anchor{next_height, current.GetHash(), current.nBits});
+        }
+    }
+
     m_current_chain_work += GetBlockProof(current);
     m_last_header_received = current;
     m_current_height = next_height;
 
     return true;
+}
+
+bool HeadersSyncState::VerifyAnchoredSegment(std::span<const CBlockHeader> headers,
+                                             const Anchor& start,
+                                             const Anchor& end,
+                                             const Consensus::Params& consensus_params)
+{
+    if (end.height <= start.height) return false;
+    const size_t expected_count{static_cast<size_t>(end.height - start.height)};
+    if (headers.size() != expected_count) return false;
+
+    uint256 prev_hash{start.hash};
+    uint32_t prev_bits{start.nBits};
+    int64_t height{start.height};
+
+    for (const CBlockHeader& hdr : headers) {
+        ++height;
+        if (hdr.hashPrevBlock != prev_hash) return false;
+        if (!PermittedDifficultyTransition(consensus_params, height, prev_bits, hdr.nBits)) return false;
+        const uint256 hash{hdr.GetHash()};
+        if (!CheckProofOfWork(hash, hdr.nBits, consensus_params)) return false;
+        prev_hash = hash;
+        prev_bits = hdr.nBits;
+    }
+    return prev_hash == end.hash;
 }
 
 bool HeadersSyncState::ValidateAndStoreRedownloadedHeader(const CBlockHeader& header)
@@ -322,4 +367,135 @@ CBlockLocator HeadersSyncState::NextHeadersRequestLocator() const
     locator.insert(locator.end(), chain_start_locator.begin(), chain_start_locator.end());
 
     return CBlockLocator{std::move(locator)};
+}
+
+ParallelHeadersRedownload::ParallelHeadersRedownload(std::vector<HeadersSyncState::Anchor> anchors,
+                                                     const Consensus::Params& consensus_params,
+                                                     NodeId trigger_peer,
+                                                     SteadyClock::time_point started_at)
+    : m_consensus_params(consensus_params),
+      m_trigger_peer(trigger_peer),
+      m_last_progress_at(started_at)
+{
+    if (anchors.size() < 2) return;
+    m_segments.reserve(anchors.size() - 1);
+    for (size_t i = 0; i + 1 < anchors.size(); ++i) {
+        if (anchors[i + 1].height > anchors[i].height) {
+            m_segments.push_back(Segment{
+                .start = anchors[i],
+                .end = anchors[i + 1],
+            });
+        }
+    }
+}
+
+bool ParallelHeadersRedownload::HasAssignedSegment(NodeId peer_id) const
+{
+    const size_t window_end{std::min(m_segments.size(), m_next_to_accept + MAX_INFLIGHT_WINDOW)};
+    for (size_t i = m_next_to_accept; i < window_end; ++i) {
+        if (m_segments[i].state == SegState::IN_FLIGHT && m_segments[i].assigned_peer == peer_id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ParallelHeadersRedownload::ReclaimTimedOut(SteadyClock::time_point now)
+{
+    const size_t window_end{std::min(m_segments.size(), m_next_to_accept + MAX_INFLIGHT_WINDOW)};
+    for (size_t i = m_next_to_accept; i < window_end; ++i) {
+        if (m_segments[i].state == SegState::IN_FLIGHT && now >= m_segments[i].assigned_at + SEGMENT_TIMEOUT) {
+            m_segments[i].state = SegState::PENDING;
+            m_segments[i].assigned_peer = -1;
+        }
+    }
+}
+
+std::optional<ParallelHeadersRedownload::SegmentAssignment> ParallelHeadersRedownload::AssignSegment(NodeId peer_id, SteadyClock::time_point now)
+{
+    if (Complete() || m_excluded_peers.contains(peer_id)) return std::nullopt;
+    ReclaimTimedOut(now);
+    if (HasAssignedSegment(peer_id)) return std::nullopt;
+
+    const size_t window_end{std::min(m_segments.size(), m_next_to_accept + MAX_INFLIGHT_WINDOW)};
+    for (size_t i = m_next_to_accept; i < window_end; ++i) {
+        if (m_segments[i].state == SegState::PENDING) {
+            m_segments[i].state = SegState::IN_FLIGHT;
+            m_segments[i].assigned_peer = peer_id;
+            m_segments[i].assigned_at = now;
+            return SegmentAssignment{i, m_segments[i].start, m_segments[i].end};
+        }
+    }
+    return std::nullopt;
+}
+
+ParallelHeadersRedownload::SubmitResult ParallelHeadersRedownload::SubmitHeaders(NodeId peer_id, std::span<const CBlockHeader> headers, SteadyClock::time_point now)
+{
+    SubmitResult res;
+    if (Complete() || headers.empty()) return res;
+
+    const size_t window_end{std::min(m_segments.size(), m_next_to_accept + MAX_INFLIGHT_WINDOW)};
+    for (size_t i = m_next_to_accept; i < window_end; ++i) {
+        Segment& seg{m_segments[i]};
+        if (seg.state != SegState::IN_FLIGHT || seg.assigned_peer != peer_id) continue;
+        if (headers.front().hashPrevBlock != seg.start.hash) {
+            // Peer replied with headers from another chain (for example, genesis
+            // fallback when it does not know this fork's anchor). Release the
+            // segment immediately and exclude non-trigger peers from retrying it.
+            seg.state = SegState::PENDING;
+            seg.assigned_peer = -1;
+            res.released = true;
+            if (peer_id != m_trigger_peer) {
+                m_excluded_peers.insert(peer_id);
+            }
+            return res;
+        }
+
+        res.matched = true;
+        if (!HeadersSyncState::VerifyAnchoredSegment(headers, seg.start, seg.end, m_consensus_params)) {
+            seg.state = SegState::PENDING;
+            seg.assigned_peer = -1;
+            res.released = true;
+            if (peer_id != m_trigger_peer) {
+                m_excluded_peers.insert(peer_id);
+            }
+            return res;
+        }
+
+        seg.headers.assign(headers.begin(), headers.end());
+        seg.state = SegState::VERIFIED;
+        seg.assigned_peer = -1;
+        m_last_progress_at = now;
+        res.valid = true;
+
+        while (m_next_to_accept < m_segments.size() && m_segments[m_next_to_accept].state == SegState::VERIFIED) {
+            auto& ready{m_segments[m_next_to_accept].headers};
+            res.ready_headers.insert(res.ready_headers.end(),
+                                     std::make_move_iterator(ready.begin()),
+                                     std::make_move_iterator(ready.end()));
+            ClearShrink(ready);
+            m_segments[m_next_to_accept].state = SegState::ACCEPTED;
+            ++m_next_to_accept;
+        }
+        res.complete = Complete();
+        return res;
+    }
+    return res;
+}
+
+bool ParallelHeadersRedownload::ReleasePeer(NodeId peer_id, bool exclude_peer)
+{
+    bool released{false};
+    const size_t window_end{std::min(m_segments.size(), m_next_to_accept + MAX_INFLIGHT_WINDOW)};
+    for (size_t i = m_next_to_accept; i < window_end; ++i) {
+        if (m_segments[i].state == SegState::IN_FLIGHT && m_segments[i].assigned_peer == peer_id) {
+            m_segments[i].state = SegState::PENDING;
+            m_segments[i].assigned_peer = -1;
+            released = true;
+        }
+    }
+    if (released && exclude_peer && peer_id != m_trigger_peer) {
+        m_excluded_peers.insert(peer_id);
+    }
+    return released;
 }
