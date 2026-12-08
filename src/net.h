@@ -108,7 +108,23 @@ inline constexpr bool DEFAULT_FORCEDNSSEED{false};
 inline constexpr bool DEFAULT_DNSSEED{true};
 inline constexpr bool DEFAULT_FIXEDSEEDS{true};
 inline constexpr size_t DEFAULT_MAXRECEIVEBUFFER = 5 * 1000;
+inline constexpr size_t HIGH_OUTBOUND_MAXRECEIVEBUFFER = 16 * 1000;
+inline constexpr size_t MAX_OUTBOUND_MAXRECEIVEBUFFER = 32 * 1000;
 inline constexpr size_t DEFAULT_MAXSENDBUFFER    = 1 * 1000;
+
+/** Return the default per-connection receive buffer (in units of 1000 bytes)
+ *  for outbound connections, scaled with system RAM on 64-bit hosts while
+ *  keeping inbound connections and low-RAM hosts at DEFAULT_MAXRECEIVEBUFFER. */
+inline constexpr size_t DefaultOutboundReceiveBufferKB(std::optional<uint64_t> total_ram)
+{
+    if constexpr (sizeof(void*) >= 8) {
+        if (total_ram) {
+            if (*total_ram >= (uint64_t{16} << 30)) return MAX_OUTBOUND_MAXRECEIVEBUFFER;
+            if (*total_ram >= (uint64_t{8} << 30)) return HIGH_OUTBOUND_MAXRECEIVEBUFFER;
+        }
+    }
+    return DEFAULT_MAXRECEIVEBUFFER;
+}
 
 inline constexpr bool DEFAULT_V2_TRANSPORT{true};
 
@@ -1104,6 +1120,7 @@ public:
         BanMan* m_banman = nullptr;
         unsigned int nSendBufferMaxSize = 0;
         unsigned int nReceiveFloodSize = 0;
+        unsigned int nOutboundReceiveFloodSize = 0;
         uint64_t nMaxOutboundLimit = 0;
         int64_t m_peer_connect_timeout = DEFAULT_PEER_CONNECT_TIMEOUT;
         std::vector<std::string> vSeedNodes;
@@ -1143,6 +1160,7 @@ public:
         m_msgproc = connOptions.m_msgproc;
         nSendBufferMaxSize = connOptions.nSendBufferMaxSize;
         nReceiveFloodSize = connOptions.nReceiveFloodSize;
+        nOutboundReceiveFloodSize = connOptions.nOutboundReceiveFloodSize ? connOptions.nOutboundReceiveFloodSize : connOptions.nReceiveFloodSize;
         m_peer_connect_timeout = std::chrono::seconds{connOptions.m_peer_connect_timeout};
         {
             LOCK(m_total_bytes_sent_mutex);
@@ -1665,6 +1683,7 @@ private:
 
     unsigned int nSendBufferMaxSize{0};
     unsigned int nReceiveFloodSize{0};
+    unsigned int nOutboundReceiveFloodSize{0};
 
     std::vector<ListenSocket> vhListenSocket;
     std::atomic<bool> fNetworkActive{true};

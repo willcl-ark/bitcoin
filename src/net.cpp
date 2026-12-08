@@ -564,7 +564,7 @@ CNode* CConnman::ConnectNode(CAddress addrConnect,
                                     .permission_flags = permission_flags,
                                     .proxy_override = proxy_override,
                                     .i2p_sam_session = std::move(i2p_transient_session),
-                                    .recv_flood_size = nReceiveFloodSize,
+                                    .recv_flood_size = nOutboundReceiveFloodSize,
                                     .use_v2transport = use_v2transport,
                                 });
         pnode->AddRef();
